@@ -1,0 +1,21 @@
+Keep visits older than 90 days available for history search, including visits
+imported from another browser. Chromium normally starts pruning them soon
+after opening the history database. Clear Browsing Data and the History page
+use a separate path and still let the user delete visits.
+
+diff --git a/components/history/core/browser/history_backend.cc b/components/history/core/browser/history_backend.cc
+index 95349790f9..78b6de6158 100644
+--- a/components/history/core/browser/history_backend.cc
++++ b/components/history/core/browser/history_backend.cc
+@@ -1370,8 +1370,9 @@ void HistoryBackend::InitImpl(
+   // Open the long-running transaction.
+   BeginSingletonTransaction();
+ 
+-  // Start expiring old stuff.
+-  expirer_.StartExpiringOldStuff(base::Days(kExpireDaysThreshold));
++  // Lan: history isn't expired after 90 days. Arc keeps a profile's whole history and its command bar
++  // searches all of it (GitHub #730); Chrome deleted every visit older than kExpireDaysThreshold.
++  // Deleting history (Clear Browsing Data, the History page) still works.
+ }
+ 
+ void HistoryBackend::CloseAllDatabases() {

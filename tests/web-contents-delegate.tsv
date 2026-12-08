@@ -1,0 +1,134 @@
+# Method	Application coverage	Page behavior
+# Scenario names identify the corresponding application tests.
+OpenURLFromTab	scenarios new-tab-link-shows,middle-click-page,page-opened-tab-shows,background-tab-autoplay	a link or form that opens or navigates (target=_blank, ⌘-click)
+ShouldAllowRendererInitiatedCrossProcessNavigation	n/a: Chrome's own navigation policy, nothing shown	a page navigating itself to another site
+NavigationStateChanged	scenarios page-console,back-forward-menu	the title, address and loading state Lan shows for a page
+VisibleSecurityStateChanged	n/a: Lan shows no padlock of Chrome's; HTTPS-only is https-only-toggle's	a page's security state
+AddNewContents	scenarios page-opened-tab-shows,blocked-popups,page-popup-closes	window.open and a page's popups, as Lan tabs
+ActivateContents	scenarios extension-window-focus,page-popup-closes	window.focus() and a notification click bringing a page forward
+IsContentsActive	n/a: only Chrome's own tab strip asks	whether a page is its window's active tab
+LoadingStateChanged	scenarios background-tab-shows,page-console	a page starting and finishing a load
+CloseContents	scenarios page-popup-closes,site-saves-on-close	window.close() from a page, and a closed tab once its unload ran
+SetContentsBounds	scenarios page-resize-window	window.resizeTo, moveTo, resizeBy, moveBy
+UpdateTargetURL	scenarios devtools-link-hover	the link under the pointer, in Lan's status line
+ContentsMouseEvent	n/a: Chrome's status bubble only	the pointer moving over a page
+ContentsZoomChange	n/a: ⌘+ and ⌘- are Lan's commands; a pinch zoom never comes here on a Mac	Ctrl+wheel zoom
+CanOverscrollContent	n/a: Aura only; a Mac's swipe is swipe-back's	overscroll navigation
+ShouldSuppressDialogs	scenarios page-dialogs	whether a page may show alert, confirm and prompt
+ShouldPreserveAbortedURLs	n/a: Chrome's address bar only	a stopped load's address
+DidAddMessageToConsole	scenarios page-console	a page's console messages
+BeforeUnloadFired	scenarios page-dialog-leave-site,site-saves-on-close,tab-leave-site	"Leave site?" and "Reload site?" (beforeunload); a closed tab's beforeunload and unload run (#705), and one that asks is asked first (#944)
+ShouldFocusLocationBarByDefault	n/a: Lan's command bar decides focus	focus after a new tab
+SetFocusToLocationBar	n/a: Lan's command bar decides focus	focus to the address bar
+ShouldFocusPageAfterCrash	n/a: Chrome's sad tab only	focus after the renderer exits unexpectedly
+ShouldResumeRequestsForCreatedWindow	n/a: Chrome's own popup bookkeeping, no UI	a new window's first requests
+TakeFocus	scenarios find-bar-focus	Tab leaving the page into the browser's UI
+CanDownload	scenarios page-permission-prompts,download-actions	a download, and several at once ("Download multiple files?")
+HandleContextMenu	scenarios page-menu-shows,page-menu-no-reading-mode	a right click: Arc's page menu
+PreHandleDragUpdate	scenarios drop-link,split-drop	a drag over a page
+PreHandleDragExit	scenarios drop-link,split-drop	a drag leaving a page
+HandleDragEnded	scenarios drop-link	a drag ending on a page
+PreHandleKeyboardEvent	scenarios shortcut-priority,native-window-shortcuts	a key before the page: Lan's shortcuts
+PreHandleMouseEvent	n/a: Chrome's own window gestures, none on a Mac	a click before the page
+PreHandleGestureEvent	n/a: touch screens only	a touch gesture
+HandleKeyboardEvent	scenarios shortcut-priority	a key the page left: Lan's shortcuts
+CanDragEnter	scenarios drop-link	whether a drag may enter a page
+ShowRepostFormWarningDialog	scenarios page-repost	"Confirm Form Resubmission" on reloading a page a form posted to
+OnGoToEntryOffset	scenarios swipe-back,back-forward-menu	history.back() and the back and forward lists
+IsWebContentsCreationOverridden	scenarios page-opened-tab-shows	a page's new window, taken by Lan
+CreateCustomWebContents	scenarios page-opened-tab-shows	a page's new window, made by Lan
+WebContentsCreated	scenarios page-opened-tab-shows,page-popup-closes	a page's new window, its opener kept
+PrerenderWebContentsCreated	n/a: Chrome's preloading, no UI	a prerendered page
+PrerenderWebContentsReleased	n/a: Chrome's preloading, no UI	a prerendered page let go
+RendererUnresponsive	scenarios page-hung	"Page Unresponsive": a page whose script never ends
+RendererResponsive	scenarios page-hung	a hung page answering again
+GetJavaScriptDialogManager	scenarios page-dialogs,page-dialog-split	alert, confirm, prompt
+OpenColorChooser	scenarios page-pickers	<input type=color> (macOS's colour panel)
+OpenEyeDropper	scenarios page-eyedropper	new EyeDropper().open()
+RunFileChooser	scenarios upload-picker,upload-picker-after-focus	<input type=file>
+UseFileChooserForFileSystemAccess	scenarios upload-picker,page-save-pickers	showOpenFilePicker, showSaveFilePicker, showDirectoryPicker
+EnumerateDirectory	scenarios page-save-pickers	<input type=file webkitdirectory>
+CreateSmsPrompt	n/a: Android only	WebOTP (navigator.credentials.get otp)
+GetCanResize	n/a: installed web apps' windows only	a web app's window controls
+GetIsAlwaysOnTopPopup	n/a: installed web apps' windows only	an always-on-top popup
+CanUseWindowingControls	n/a: installed web apps' windows only	window.minimize() and friends
+MinimizeFromWebAPI	n/a: installed web apps' windows only	window.minimize()
+MaximizeFromWebAPI	n/a: installed web apps' windows only	window.maximize()
+RestoreFromWebAPI	n/a: installed web apps' windows only	window.restore()
+SetResizableFromWebAPI	n/a: installed web apps' windows only	window.setResizable()
+GetWindowShowState	n/a: installed web apps' windows only	display-state media queries
+CanEnterFullscreenModeForTab	scenarios page-fullscreen-keyboard-lock,little-window-fullscreen	requestFullscreen
+EnterFullscreenModeForTab	scenarios page-fullscreen-keyboard-lock,little-window-fullscreen	requestFullscreen
+FullscreenStateChangedForTab	scenarios page-fullscreen-keyboard-lock	a page's full screen changing
+ExitFullscreenModeForTab	scenarios page-fullscreen-keyboard-lock,little-window-fullscreen	exitFullscreen and Esc
+IsFullscreenForTabOrPending	scenarios page-fullscreen-keyboard-lock,little-window-fullscreen-bar	document.fullscreenElement
+GetFullscreenState	scenarios page-fullscreen-keyboard-lock	a page's full screen, as Lan shows it
+GetDisplayMode	n/a: installed web apps only (display-mode media query)	@media (display-mode)
+GetApplicationContext	n/a: installed web apps only	an app's context
+GetProtocolHandlerSecurityLevel	scenarios page-permission-prompts	registerProtocolHandler's allowed schemes
+RegisterProtocolHandler	scenarios page-permission-prompts	navigator.registerProtocolHandler
+UnregisterProtocolHandler	n/a: no prompt: it only forgets a handler	navigator.unregisterProtocolHandler
+FindMatchRectsReply	n/a: Android only	find-in-page match rectangles
+UpdatePreferredSize	scenarios extension-popup-shown	an extension popup sizing itself
+ResizeDueToAutoResize	scenarios extension-popup-shown	an extension popup sizing itself
+RequestPointerLock	scenarios page-pointer-lock	element.requestPointerLock()
+LostPointerLock	scenarios page-pointer-lock	a page's pointer lock ending
+IsWaitingForPointerLockPrompt	scenarios page-pointer-lock	a pointer lock waiting on its prompt
+AllowKeyboardLockForInnerContents	n/a: guest views only	keyboard lock in an embedded guest
+RequestKeyboardLock	scenarios page-fullscreen-keyboard-lock	navigator.keyboard.lock()
+CancelKeyboardLockRequest	scenarios page-fullscreen-keyboard-lock	navigator.keyboard.unlock()
+RequestMediaAccessPermission	scenarios permission-doubled-request,page-share-tab	getUserMedia, getDisplayMedia
+ProcessSelectAudioOutput	n/a: selectAudioOutput isn't shipped in Chrome 158	navigator.mediaDevices.selectAudioOutput
+CheckMediaAccessPermission	scenarios permission-doubled-request	whether a page may use the camera or microphone
+GetTitleForMediaControls	scenarios player-follows-session	the title in macOS's Now Playing
+CreateAudioStreamBrokerFactory	n/a: Chrome's audio plumbing, no UI	audio streams
+ShouldBlockMediaRequest	n/a: Chrome's preloading, no UI	media in a prerendered page
+SetOverlayMode	n/a: Android only	video overlays
+GetSizeForNewRenderView	n/a: Chrome's own sizing, no UI	a new page's first size
+GuestSaveFrame	n/a: guest views only	saving a guest's frame
+SaveFrame	checklist	the PDF viewer's Save button (an unchanged PDF), and Save Page As
+OnDidBlockNavigation	scenarios blocked-popups	a blocked popup or redirect
+PassiveInsecureContentFound	n/a: Chrome's own policy: http images on https pages load, no UI	mixed content
+ShouldAllowRunningInsecureContent	n/a: Chrome's own policy: blocked, no UI	mixed scripts
+SetTopControlsShownRatio	n/a: Android only	browser controls
+GetTopControlsHeight	n/a: Android only	browser controls
+GetTopControlsMinHeight	n/a: Android only	browser controls
+GetBottomControlsHeight	n/a: Android only	browser controls
+GetBottomControlsMinHeight	n/a: Android only	browser controls
+ShouldAnimateBrowserControlsHeightChanges	n/a: Android only	browser controls
+DoBrowserControlsShrinkRendererSize	n/a: Android only	browser controls
+GetVirtualKeyboardHeight	n/a: Android only	the on-screen keyboard
+OnlyExpandTopControlsAtPageTop	n/a: Android only	browser controls
+SetTopControlsGestureScrollInProgress	n/a: Android only	browser controls
+PrintCrossProcessSubframe	scenarios page-print-frame	print() from a frame of another site
+CapturePaintPreviewOfSubframe	n/a: Chrome's paint previews, never used by Lan	paint previews
+IsDocumentPictureInPictureBlockedBySystem	scenarios pip-document-window	documentPictureInPicture.requestWindow
+EnterPictureInPicture	scenarios pip-document-window,pip-double-click,meet-auto-picture-in-picture	video.requestPictureInPicture()
+GetWindowBoundsInScreen	scenarios upload-picker,pip-document-window	the window a page's picker or PiP window is measured against
+ExitPictureInPicture	scenarios pip-leave-tab	document.exitPictureInPicture()
+UpdateUserGestureCarryoverInfo	n/a: Android only	a gesture carried into a new tab
+ShouldAllowLazyLoad	n/a: Chrome's loading policy, no UI	loading=lazy
+IsBackForwardCacheSupported	n/a: Chrome's caching, no UI	back/forward cache
+IsPrerender2Supported	n/a: Chrome's preloading, no UI	speculation rules
+AllowedPrerenderingCount	n/a: Chrome's preloading, no UI	speculation rules
+ShouldOverrideUserAgentForPreloading	n/a: Chrome's preloading, no UI	speculation rules
+ShouldAllowPartialParamMismatchOfPrerender2	n/a: Chrome's preloading, no UI	speculation rules
+ShouldShowStaleContentOnEviction	n/a: Android only	evicted pages
+GetInstalledWebappGeolocationContext	n/a: Android only	location for installed web apps
+IsPrivileged	n/a: Chrome's own WebUI pages only	privileged pages
+DidChangeCloseSignalInterceptStatus	n/a: Android only (CloseWatcher and the back button)	CloseWatcher
+DraggableRegionsChanged	n/a: installed web apps' title bars only	app-region: drag
+ShouldUseInstancedSystemMediaControls	n/a: installed web apps only	media controls per app
+MaybeCopyContentAreaAsBitmap	n/a: Android only	back gesture screenshots
+MaybeCopyContentAreaAsHardwareBuffer	n/a: Android only	back gesture screenshots
+MaybeCopyContentAreaAsBitmapSync	n/a: Android only	back gesture screenshots
+GetBackForwardTransitionFallbackUXInternalPageIcon	n/a: Android only	back gesture animation
+DidBackForwardTransitionAnimationChange	n/a: Android only	back gesture animation
+GetBackForwardTransitionFallbackUXConfig	n/a: Android only	back gesture animation
+GetSavedRelatedApplications	n/a: installed web apps only	navigator.getInstalledRelatedApps
+GetResponsibleWebContents	n/a: Chrome's own bookkeeping, no UI	the page responsible for another
+IsPictureInPictureEnabled	scenarios pip-double-click	whether a video may go Picture in Picture
+IsImmersivePlaybackEnabled	n/a: XR headsets only	immersive playback
+RequestImmersivePlaybackConfirmation	n/a: XR headsets only	immersive playback
+OnAttached	n/a: Chrome's own tab strip bookkeeping	a page joining a Browser
+OnDetaching	n/a: Chrome's own tab strip bookkeeping	a page leaving a Browser

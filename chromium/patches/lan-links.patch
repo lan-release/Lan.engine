@@ -1,0 +1,92 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/chrome_content_browser_client.h"
+ 
++#include "chrome/browser/lan_engine_hooks.h"
++
+ #include <algorithm>
+ #include <iterator>
+ #include <map>
+@@ -5817,6 +5819,10 @@ void ChromeContentBrowserClient::RemovePresentationObserver(
+ void ChromeContentBrowserClient::CreateThrottlesForNavigation(
+     content::NavigationThrottleRegistry& registry) {
+   CreateAndAddChromeThrottlesForNavigation(registry);
++  // Lan: its pages' links that open in a Peek, pages it shows in WebKit (lan_engine_hooks.h).
++  if (lan::g_navigation_throttles) {
++    lan::g_navigation_throttles(registry);
++  }
+ }
+ 
+ void ChromeContentBrowserClient::CreateThrottlesForCommitWithoutUrlLoader(
+@@ -7633,6 +7639,14 @@ bool ChromeContentBrowserClient::HandleExternalProtocol(
+     mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory) {
+   CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
+ 
++  // Lan: another app's address (or lan-boost:) from a page of Lan's: Lan asks about it (lan_engine_hooks.h).
++  if (lan::g_external_protocol && is_primary_main_frame) {
++    content::WebContents* contents = web_contents_getter.Run();
++    if (contents && lan::g_external_protocol(contents, url, has_user_gesture, initiating_origin)) {
++      return true;
++    }
++  }
++
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+   // Handle the google-chrome:// scheme (and chromium://).
+diff --git a/chrome/browser/download/chrome_download_manager_delegate.cc b/chrome/browser/download/chrome_download_manager_delegate.cc
+--- a/chrome/browser/download/chrome_download_manager_delegate.cc
++++ b/chrome/browser/download/chrome_download_manager_delegate.cc
+@@ -1290,6 +1290,11 @@ bool ChromeDownloadManagerDelegate::InterceptDownloadIfApplicable(
+     bool is_transient,
+     bool is_content_initiated,
+     content::WebContents* web_contents) {
++  // Lan: an Option-clicked link in a page of Lan's opens in Split View instead (lan_engine_hooks.h).
++  if (lan::g_download_intercept && web_contents &&
++      lan::g_download_intercept(web_contents, url)) {
++    return true;
++  }
+   PolicyBlocklistService* service =
+       ChromePolicyBlocklistServiceFactory::GetForProfile(profile_);
+   policy::URLBlocklist::URLBlocklistState blocklist_state =
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -635,6 +635,15 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
+                                   std::move(navigation_handle_callback));
+   }
+ 
++  // Lan: a page of Lan's link opened elsewhere than its own tab (a ⌘-click, a Shift-click, Chrome's split view
++  // click) may open Lan's way instead (lan_engine_hooks.h).
++  if (lan::g_link_open && source && params.is_renderer_initiated &&
++      params.disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
++      lan::g_link_open(source, params.url, params.disposition,
++                       params.user_gesture)) {
++    return nullptr;
++  }
++
+   tabs::TabInterface* const source_tab =
+       source ? tabs::TabInterface::MaybeGetFromContents(source) : nullptr;
+   const bool is_already_split =
+@@ -759,6 +768,19 @@ content::WebContents* BrowserWebContentsDelegate::AddNewContents(
+     }
+   }
+ 
++  // Lan: a page of Lan's may open the link its own way (a Peek, a Little Window, a split pane, another app); then
++  // this page is dropped and no tab is made (lan_engine_hooks.h).
++  if (lan::g_link_open && source &&
++      lan::g_link_open(source, target_url, disposition, user_gesture)) {
++    return nullptr;
++  }
++  // Lan: a page's own pop-up (window.open with features) is a tab of Lan's, as on CEF: it goes in the tab strip,
++  // where Lan adopts it, instead of a pop-up window of Chrome's.
++  if (lan::g_is_lan_page && source && lan::g_is_lan_page(source) &&
++      disposition == ui::mojom::WindowOpenDisposition::kNewPopup) {
++    disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
++  }
++
+   FullscreenController* fullscreen_controller =
+       exclusive_access_manager_->fullscreen_controller();
+ #if BUILDFLAG(IS_MAC)

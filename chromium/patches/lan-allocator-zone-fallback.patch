@@ -1,0 +1,108 @@
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_apple.cc b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_apple.cc
+index 5766259cf1..61a05d4b5d 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_apple.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_apple.cc
+@@ -3,10 +3,13 @@
+ // found in the LICENSE file.
+ 
+ #include "partition_alloc/shim/allocator_shim.h"
++#include "partition_alloc/shim/lan_zone_fallback_apple.h"
+ 
+ #include <malloc/malloc.h>
+ #include <unistd.h>
+ 
++#include <atomic>
++
+ #include "partition_alloc/build_config.h"
+ #include "partition_alloc/buildflags.h"
+ #include "partition_alloc/partition_alloc_base/apple/mach_logging.h"
+@@ -27,6 +30,23 @@
+ 
+ namespace allocator_shim {
+ 
++namespace {
++std::atomic<malloc_zone_t*> g_lan_replaced_default_zone{nullptr};
++std::atomic<void*> g_lan_hide_zones_for{nullptr};
++}  // namespace
++
++void LanSetReplacedDefaultZone(malloc_zone_t* zone) {
++  g_lan_replaced_default_zone.store(zone, std::memory_order_release);
++}
++
++malloc_zone_t* LanReplacedDefaultZone() {
++  return g_lan_replaced_default_zone.load(std::memory_order_acquire);
++}
++
++void LanHideZonesForTesting(void* ptr) {
++  g_lan_hide_zones_for.store(ptr, std::memory_order_release);
++}
++
+ void TryFreeDefaultFallbackToFindZoneAndFree(void* ptr) {
+   if (!ptr) [[unlikely]] {
+     return;
+@@ -37,6 +57,11 @@ void TryFreeDefaultFallbackToFindZoneAndFree(void* ptr) {
+   kern_return_t result =
+       malloc_get_all_zones(mach_task_self(), nullptr, &zones, &zone_count);
+   PA_MACH_CHECK(result == KERN_SUCCESS, result) << "malloc_get_all_zones";
++  void* hidden = ptr;
++  if (g_lan_hide_zones_for.load(std::memory_order_relaxed) == ptr &&
++      g_lan_hide_zones_for.compare_exchange_strong(hidden, nullptr, std::memory_order_acq_rel)) [[unlikely]] {
++    zone_count = 0;
++  }
+ 
+   // "find_zone_and_free" expected by try_free_default.
+   //
+@@ -57,6 +82,13 @@ void TryFreeDefaultFallbackToFindZoneAndFree(void* ptr) {
+     }
+   }
+ 
++  // Lan (lan_zone_fallback_apple.h): the system zone is out of the zone table while PartitionAlloc moves its own
++  // zone first at load, and Lan's process already has AppKit's threads freeing blocks then.
++  if (malloc_zone_t* zone = LanReplacedDefaultZone(); zone && zone->size(zone, ptr)) {
++    zone->free(zone, ptr);
++    return;
++  }
++
+   // There must be an owner zone.
+   PA_CHECK(false) << "Oops! No zone found for "
+                   << reinterpret_cast<uintptr_t>(ptr);
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_apple_default_zone.h b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_apple_default_zone.h
+index 95c4cd80ed..0dc52c1431 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_apple_default_zone.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_apple_default_zone.h
+@@ -325,6 +325,8 @@ InitializeDefaultMallocZoneWithPartitionAlloc() {
+   InitializeZone();
+ 
+   malloc_zone_t* system_default_zone = GetDefaultMallocZoneOrDie();
++  // Lan (allocator_shim.h): remembered before it leaves the zone table below.
++  LanSetReplacedDefaultZone(system_default_zone);
+   if (system_default_zone->zone_name == kDelegatingZoneName) {
+     // The first zone is our zone, we can unregister it, replacing it with the
+     // new one. This relies on a precise zone setup, done in
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/lan_zone_fallback_apple.h b/base/allocator/partition_allocator/src/partition_alloc/shim/lan_zone_fallback_apple.h
+new file mode 100644
+index 0000000000..3f525338d0
+--- /dev/null
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/lan_zone_fallback_apple.h
+@@ -0,0 +1,21 @@
++// See //lan/NOTICES.txt for this file's original copyright notice and MIT license.
++#ifndef PARTITION_ALLOC_SHIM_LAN_ZONE_FALLBACK_APPLE_H_
++#define PARTITION_ALLOC_SHIM_LAN_ZONE_FALLBACK_APPLE_H_
++
++#include <malloc/malloc.h>
++
++#include "partition_alloc/partition_alloc_base/component_export.h"
++
++namespace allocator_shim {
++
++// AppKit threads can free memory before Chrome's framework finishes loading. Keep the original
++// default zone available while PartitionAlloc temporarily removes it from the table to put its
++// own zone first. The allocator-zone-swap-free.scenario test exercises this interval.
++PA_COMPONENT_EXPORT(ALLOCATOR_SHIM) void LanSetReplacedDefaultZone(malloc_zone_t* zone);
++PA_COMPONENT_EXPORT(ALLOCATOR_SHIM) malloc_zone_t* LanReplacedDefaultZone();
++// For Lan's scenarios: the fallback free of `ptr` finds no zone in the zone table, as during that move.
++PA_COMPONENT_EXPORT(ALLOCATOR_SHIM) void LanHideZonesForTesting(void* ptr);
++
++}  // namespace allocator_shim
++
++#endif  // PARTITION_ALLOC_SHIM_LAN_ZONE_FALLBACK_APPLE_H_

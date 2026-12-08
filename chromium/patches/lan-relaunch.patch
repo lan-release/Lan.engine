@@ -1,0 +1,46 @@
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -558,6 +558,12 @@
+   }
+ #endif
+ 
++  // Lan: its app opens the launch's URLs (lan::g_relaunch).
++  if (lan::g_relaunch) {
++    lan::g_relaunch(command_line);
++    return;
++  }
++
+   StartupProfilePathInfo startup_profile_path_info =
+       GetStartupProfilePath(current_directory, command_line,
+                             /*ignore_profile_picker=*/false);
+diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
+--- a/chrome/app/chrome_main.cc
++++ b/chrome/app/chrome_main.cc
+@@ -34,6 +34,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/app/chrome_main_mac.h"
+ #include "chrome/common/mac/detect_inappropriate_exit.h"
++#include "lan/bridge.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+@@ -179,6 +180,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++  lan::g_another_instance_was_notified = false;
+   chrome::InitializeExitSixtyNineDetector();
+   SetUpBundleOverrides();
+ #endif
+@@ -222,6 +224,10 @@
+ #endif
+ 
+   int rv = content::ContentMain(std::move(params));
++#if BUILDFLAG(IS_MAC)
++  lan::g_another_instance_was_notified =
++      rv == CHROME_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED;
++#endif
+ 
+   if (IsNormalResultCode(static_cast<ResultCode>(rv))) {
+     return content::RESULT_CODE_NORMAL_EXIT;

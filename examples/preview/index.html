@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lan.engine · Canvas</title>
+<style>
+  :root { font: 15px Inter, -apple-system, BlinkMacSystemFont, sans-serif; color: #1c272b; background: #f5f5ef; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 980px; margin: auto; padding: 40px clamp(22px, 6vw, 64px) 28px; }
+  header, .controls, dl > div { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  h1 { margin: 0; font-size: clamp(34px, 5vw, 55px); font-weight: 650; letter-spacing: -0.055em; }
+  .version, dd, output { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 13px; }
+  .version { white-space: nowrap; }
+  canvas { display: block; width: 100%; margin-top: 25px; border-radius: 14px; }
+  .controls { margin: 16px 0 26px; }
+  h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  label { display: inline-flex; align-items: center; gap: 9px; font-size: 13px; }
+  input { width: clamp(70px, 15vw, 140px); accent-color: #13736c; }
+  output { min-width: 2ch; }
+  dl { margin: 0; }
+  dl > div { border-top: 1px solid #cbd2ca; padding: 10px 0; }
+  dt { color: #465958; }
+  dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+  @media (max-width: 550px) { header { align-items: start; flex-direction: column; gap: 6px; } main { padding-top: 22px; } }
+</style>
+<main>
+  <header><h1>Lan.engine</h1><div class="version" id="version"></div></header>
+  <canvas width="1080" height="346" aria-label="用 Canvas 绘制的波形"></canvas>
+  <div class="controls">
+    <h2>Canvas 渲染预览</h2>
+    <label>波形密度 <input type="range" min="12" max="64" value="42" id="density"><output for="density">42</output></label>
+  </div>
+  <dl>
+    <div><dt>当前框架</dt><dd id="framework">正在读取…</dd></div>
+    <div><dt>原生类</dt><dd id="native-classes">正在读取…</dd></div>
+    <div><dt>浏览记录</dt><dd id="history">正在读取…</dd></div>
+  </dl>
+</main>
+<script>
+  const canvas = document.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const density = document.getElementById('density');
+  function draw() {
+    const { width, height } = canvas;
+    const count = Number(density.value);
+    ctx.fillStyle = '#102435';
+    ctx.fillRect(0, 0, width, height);
+    const color = ctx.createLinearGradient(0, 0, width, 0);
+    color.addColorStop(0, '#60bcb1');
+    color.addColorStop(0.48, '#b5f5c8');
+    color.addColorStop(1, '#f2b76f');
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    for (let i = 0; i < count; ++i) {
+      const band = i / (count - 1);
+      ctx.beginPath();
+      for (let x = 0; x <= width; x += 2) {
+        const t = x / width;
+        const y = height * (0.22 + 0.54 * band + 0.12 * Math.sin(t * 8.1 + band * 3.6)
+          + 0.095 * Math.cos(t * 15.4 - band * 4.8) * Math.sin(t * Math.PI));
+        if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    document.querySelector('output').value = count;
+  }
+  density.addEventListener('input', draw);
+  draw();
+  function showEngine({ version, framework, applicationClass, browserClass, method, entry }) {
+    document.getElementById('version').textContent = 'Chromium ' + version;
+    document.getElementById('framework').textContent = framework;
+    if (applicationClass && browserClass) {
+      document.getElementById('native-classes').textContent = applicationClass + ' · ' + browserClass;
+    }
+    document.getElementById('history').textContent = method + ' → ' + entry;
+  }
+</script>
+</html>

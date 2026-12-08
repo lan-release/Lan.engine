@@ -1,0 +1,27 @@
+Refresh Safe Browsing lists shortly after launch and at most once a day
+after a successful update. This limits requests against a shared API key.
+New entries may take until the next daily refresh or launch to reach a client.
+
+diff --git a/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc b/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc
+--- a/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc
++++ b/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "components/safe_browsing/core/browser/db/v4_update_protocol_manager.h"
+ 
++#include <algorithm>
++
+ #include "base/base64url.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -185,6 +187,10 @@
+     }
+     next_update_interval_ = base::Seconds(minimum_wait_duration_seconds);
+   }
++  // Limit requests against the shared Safe Browsing API quota. Wait at least
++  // 24 hours after a successful update, or longer if the server requires it.
++  // The first update shortly after launch keeps its usual schedule.
++  next_update_interval_ = std::max(next_update_interval_, base::Hours(24));
+ 
+   for (ListUpdateResponse& list_update_response :
+        *response.mutable_list_update_responses()) {

@@ -1,0 +1,13 @@
+is_official_build = true
+is_debug = false
+is_component_build = false
+use_remoteexec = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+enable_dsyms = false
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+enable_widevine = true
+disable_fieldtrial_testing_config = true
+clang_use_chrome_plugins = false

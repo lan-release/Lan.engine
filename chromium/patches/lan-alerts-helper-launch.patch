@@ -1,0 +1,18 @@
+diff --git a/chrome/app/chrome_main_mac.mm b/chrome/app/chrome_main_mac.mm
+--- a/chrome/app/chrome_main_mac.mm
++++ b/chrome/app/chrome_main_mac.mm
+@@ -47,8 +47,13 @@
+   }
+ 
+   // Check if our executable name matches the helper app for notifications.
++  // With AperitifHelpers enabled in lan/engine_main.mm, macOS also launches
++  // "<name> Helper (Aperitif Alerts)" without arguments for notifications.
++  // In 0.1.46 this helper exited with "Helper application requires --type".
++  // See alerts-helper-launched-bare.scenario.
+   std::string helper_name = path.BaseName().value();
+-  return base::EndsWith(helper_name, chrome::kMacHelperSuffixAlerts);
++  return base::EndsWith(helper_name, chrome::kMacHelperSuffixAlerts) ||
++         base::EndsWith(helper_name, " (Aperitif Alerts)");
+ }
+ 
+ // Safe Exam Browser has been observed launching helper processes directly,

@@ -1,0 +1,13 @@
+diff --git a/components/os_crypt/common/keychain_password_mac.mm b/components/os_crypt/common/keychain_password_mac.mm
+--- a/components/os_crypt/common/keychain_password_mac.mm
++++ b/components/os_crypt/common/keychain_password_mac.mm
+@@ -30,5 +30,8 @@
+ const char kDefaultAccountName[] = "Chrome";
+ #else
+-const char kDefaultServiceName[] = "Chromium Safe Storage";
++// Lan creates this service in the user's Keychain before Chromium starts.
++// The account inside this service is named "Chromium", the same account
++// selected below in open-source Chromium builds.
++const char kDefaultServiceName[] = "Lan Safe Storage";
+ const char kDefaultAccountName[] = "Chromium";
+ #endif

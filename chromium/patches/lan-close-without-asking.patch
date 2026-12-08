@@ -1,0 +1,31 @@
+Run beforeunload, pagehide and unload when the user closes a tab. A forced
+close skips those handlers, which some sites use to save session state. The
+bridge marks the tabs being closed so Chrome accepts their "Leave site?"
+prompt automatically.
+
+diff --git a/components/javascript_dialogs/app_modal_dialog_manager.cc b/components/javascript_dialogs/app_modal_dialog_manager.cc
+--- a/components/javascript_dialogs/app_modal_dialog_manager.cc
++++ b/components/javascript_dialogs/app_modal_dialog_manager.cc
+@@ -14,6 +14,7 @@
+ #include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#include "chrome/browser/lan_engine_hooks.h"  // nogncheck: Lan's layer (embedder integration)
+ #include "components/javascript_dialogs/app_modal_dialog_manager_delegate.h"
+ #include "components/javascript_dialogs/app_modal_dialog_queue.h"
+ #include "components/javascript_dialogs/app_modal_dialog_view.h"
+@@ -162,6 +163,14 @@
+     return;
+   }
+ 
++  // Lan: a page Lan is closing ran its beforeunload and goes without asking
++  // "Leave site?", as Arc's tabs do (lan_engine_hooks.h, GitHub #705).
++  if (lan::g_closing_without_asking &&
++      lan::g_closing_without_asking(web_contents)) {
++    std::move(callback).Run(true, std::u16string());
++    return;
++  }
++
+   // Build the dialog message. We explicitly do _not_ allow the webpage to
+   // specify the contents of this dialog, as per the current spec
+   //
