@@ -83,6 +83,13 @@ apply_sources() {
   "$repo/chromium/apply.sh" "$src"
 }
 
+security_manifest() {
+  local operation="$1"
+  shift
+  python3 -I "$repo/scripts/security-manifest.py" "$operation" "$src" "$framework/Lan Framework" \
+    "$src/$out/.lan-security-build.json" "$CHROMIUM_VERSION" "$CHROMIUM_REVISION" "$@"
+}
+
 build() {
   if ! cmp -s "$repo/chromium.pin" "$root/.lan-engine-sync"; then
     sync_sources
@@ -93,6 +100,7 @@ build() {
 target_cpu = \"$arch\""
   (cd "$src" && gn gen "$out" --args="$args" && nice -n 10 autoninja -C "$out" chrome)
   verify
+  security_manifest build
 }
 
 verify() {
@@ -108,6 +116,11 @@ verify() {
   [ -x "$app/Contents/MacOS/Lan" ] || fail "Missing the Lan browser executable in $app"
   [ "$(readlink "$framework/Versions/Current")" = "$CHROMIUM_VERSION" ] ||
     fail "Missing the link to the pinned framework version"
+  [ -d "$framework/Versions/$CHROMIUM_VERSION" ] && [ ! -L "$framework/Versions/$CHROMIUM_VERSION" ] ||
+    fail "Missing the pinned framework version directory"
+  local extra_versions
+  extra_versions="$(find "$framework/Versions" -mindepth 1 -maxdepth 1 ! -name "$CHROMIUM_VERSION" ! -name Current -print)"
+  [ -z "$extra_versions" ] || fail "Unexpected framework versions or entries: $extra_versions"
   local install_name="@executable_path/../Frameworks/Lan Framework.framework/Versions/$CHROMIUM_VERSION/Lan Framework"
   otool -D "$bin" | grep -Fx -- "$install_name" >/dev/null || fail "Unexpected Mach-O install name for $bin"
   lipo "$app/Contents/MacOS/Lan" -verify_arch "$macho_arch"
@@ -163,8 +176,9 @@ package() (
   cp "$repo/chromium/patches/ungoogled/LICENSE" "$work/licenses/ungoogled-chromium.txt"
   COPYFILE_DISABLE=1 tar -cJf "$work/$name" -C "$(dirname "$framework")" "Lan Framework.framework" \
     -C "$work" licenses
+  security_manifest package "$work/$name"
   (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
-  mv "$work/$name" "$work/$name.sha256" "$dist/"
+  mv "$work/$name" "$work/$name.sha256" "$work/$name.security.json" "$dist/"
   echo "$dist/$name"
 )
 

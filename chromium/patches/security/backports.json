@@ -1,0 +1,40 @@
+{
+  "chromium_version": "159.0.8154.59",
+  "chromium_revision": "feb46ee808abee961e9321277b70b55697d3f8ad",
+  "backports": [
+    {
+      "cve": "CVE-2026-141727",
+      "upstream_commit": "bae452ef1dd1e6bb7a7cc8d6ec5dd255f391e151",
+      "patch_sha256": "5355e565756d1171eff3779ba8ff8cea6e4c0be10594e266faaa76be3ddd6758",
+      "files": {
+        "third_party/blink/renderer/core/paint/replaced_painter.cc": "6041f899e77ceda5d13da4cf605cdc50a41aa606a24afdd138249efe0618bdc6"
+      }
+    },
+    {
+      "cve": "CVE-2026-141808",
+      "upstream_commit": "ae0318515aca2f0f55f28c65eb1cafacb6963dec",
+      "patch_sha256": "e14fcb426d44bb9a9b059bcf7cb2da8e8abe7a039c21a5333bab68f32e19ecb9",
+      "files": {
+        "third_party/blink/renderer/modules/xr/xr_session.cc": "b47af76bf08f8b67119e7982cd344b20d00e8409edff3afb931822662673dba2",
+        "third_party/blink/renderer/modules/xr/xr_webgl_binding.cc": "ca2d9d05212408b83be0e64ce88a6b75f5103df248e144ec6d6a249ba55c81e2",
+        "third_party/blink/renderer/modules/xr/xr_webgl_cubemap_swap_chain.cc": "264b3ff742d0f90f8e0cf9cc4e9f55095055cee2b184c355db5cbd4f83e22a9b",
+        "third_party/blink/renderer/modules/xr/xr_webgl_drawing_buffer_swap_chain.cc": "b182f8dcf283d0e80e7d1f83f9ad7cd4c5410907a3db6bd1f3b7410ea3e07210",
+        "third_party/blink/renderer/modules/xr/xr_webgl_drawing_context.cc": "eaf87305c5fe69a869e473cd64b94f7b42e238ef6c7a6c89a1dd7c9a843f16a5",
+        "third_party/blink/renderer/modules/xr/xr_webgl_swap_chain.cc": "2b7b282f92ef91d5e3b8089021968f21cefeb9865c7f60656226026db4c41aec",
+        "third_party/blink/renderer/modules/xr/xr_webgl_swap_chain.h": "479ba6de0007e4e3a20bad4b633bb6b238c4e7d594f3b08bd6b5b9c0b2794797",
+        "third_party/blink/renderer/modules/xr/xr_webgl_texture_array_swap_chain.cc": "9499cb75b4fecc3c4fe9cba1719924dc6b44d66fbe9a0ac2671359fc28d240ad",
+        "third_party/blink/renderer/platform/graphics/gpu/xr_frame_transport.cc": "64907a2ac0ab930c16aa2b402282264102dbb4d739e61f776bd318ef918ecf3f",
+        "third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc": "4bc4423cdd60608cffacb2a996ef879c8e64f65c3252abbece9729b5c82846d6"
+      }
+    },
+    {
+      "cve": "CVE-2026-141848",
+      "upstream_commit": "9d087211a3ad0648755ee560ee4ed3a4c9bfd0ed",
+      "patch_sha256": "d247558f5b973445b705ed478a8fc3098ea08a7048c788f10bd0efb77c6aa7a7",
+      "files": {
+        "third_party/blink/renderer/modules/xr/xr_camera_update_helper.cc": "9d129bfb08f65de7c40d7f78d6d4d338880ee5d1bc59f85f711bb087ccc1748e",
+        "third_party/blink/renderer/modules/xr/xr_camera_update_helper.h": "911414852ba2ffe1d14c0918d744c8a535859a5f1fec00f3012930e8e40c45d4"
+      }
+    }
+  ]
+}

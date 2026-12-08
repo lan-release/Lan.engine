@@ -10,7 +10,21 @@ diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/ch
  #include <algorithm>
  #include <iterator>
  #include <map>
-@@ -5817,6 +5819,10 @@ void ChromeContentBrowserClient::RemovePresentationObserver(
+@@ -1363,6 +1365,13 @@ void LaunchURL(
++  // Let the Lan page prompt for external links after Chromium's navigation checks.
++  if (is_primary_main_frame && lan::g_external_protocol &&
++      lan::g_external_protocol(web_contents, url, has_user_gesture,
++                               initiating_origin)) {
++    return;
++  }
++
+   // If the URL is in allowlist, we launch it without asking the user and
+   // without any additional security checks. Since the URL is allowlisted,
+   // we assume it can be executed.
+   if (is_allowlisted) {
+     ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck(
+         url, web_contents, std::move(initiator_document));
+@@ -5817,6 +5826,10 @@ void ChromeContentBrowserClient::RemovePresentationObserver(
  void ChromeContentBrowserClient::CreateThrottlesForNavigation(
      content::NavigationThrottleRegistry& registry) {
    CreateAndAddChromeThrottlesForNavigation(registry);
@@ -21,21 +35,6 @@ diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/ch
  }
  
  void ChromeContentBrowserClient::CreateThrottlesForCommitWithoutUrlLoader(
-@@ -7633,6 +7639,14 @@ bool ChromeContentBrowserClient::HandleExternalProtocol(
-     mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory) {
-   CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
- 
-+  // Lan: another app's address (or lan-boost:) from a page of Lan's: Lan asks about it (lan_engine_hooks.h).
-+  if (lan::g_external_protocol && is_primary_main_frame) {
-+    content::WebContents* contents = web_contents_getter.Run();
-+    if (contents && lan::g_external_protocol(contents, url, has_user_gesture, initiating_origin)) {
-+      return true;
-+    }
-+  }
-+
- #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
-     BUILDFLAG(IS_WIN)
-   // Handle the google-chrome:// scheme (and chromium://).
 diff --git a/chrome/browser/download/chrome_download_manager_delegate.cc b/chrome/browser/download/chrome_download_manager_delegate.cc
 --- a/chrome/browser/download/chrome_download_manager_delegate.cc
 +++ b/chrome/browser/download/chrome_download_manager_delegate.cc

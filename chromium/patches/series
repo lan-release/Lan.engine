@@ -91,4 +91,6 @@ extension-shared-remove-hint.patch
 lan-page-host-tab-strip.patch
 lan-allocator-zone-fallback.patch
 lan-service-worker-bfcache-evict.patch
-blink-detached-realm-serialization.patch
+security/CVE-2026-141727.patch
+security/CVE-2026-141808.patch
+security/CVE-2026-141848.patch
