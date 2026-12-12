@@ -24,6 +24,7 @@
 #include "lan/page_protocol.h"
 #include "lan/permission_prompt.h"
 #include "lan/profile_prefs.h"
+#include "lan/quit_state.h"
 
 #include <fcntl.h>
 #include <objc/message.h>
@@ -73,6 +74,7 @@
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/lifetime/termination_notification.h"
 #include "chrome/browser/permissions/system/system_permission_settings.h"
 #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
@@ -93,6 +95,7 @@
 #include "components/saved_tab_groups/public/types.h"
 #include "components/tab_groups/tab_group_color.h"
 #include "components/tab_groups/tab_group_id.h"
+#include "components/javascript_dialogs/tab_modal_dialog_manager.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
 #include "components/tabs/public/tab_interface.h"
@@ -273,7 +276,7 @@ NSArray<NSString*>* g_document_start_params = nil;
 NSUInteger g_document_start_generation = 0;
 NSString* g_extension_profiles = nil;
 bool g_ready = false;
-bool g_quitting = false;
+lan::QuitState g_quit;
 // Published from the app’s filter queue. Chromium installs dynamic rules separately in each profile.
 std::atomic<bool> g_bundled_network_rules_expected{false};
 NSMutableArray<void (^)(void)>* g_ready_blocks = nil;
@@ -1909,11 +1912,67 @@ void DropSparePages() {
   [SparePages() removeAllObjects];
 }
 
-void StopBridge() {
-  g_quitting = true;
+// Called after Chromium's beforeunload checks, while the tab modal managers
+// and their native views are still alive. Do not touch app-modal beforeunload
+// dialogs: their responses belong to BrowserCloseManager.
+void PrepareBrowserShutdown() {
+  if (!g_quit.BeginBrowserShutdown()) {
+    return;
+  }
+  NSLog(@"Lan: quit: closing browsers");
+  std::vector<base::WeakPtr<content::WebContents>> pages;
+  for (const auto& entry : PagesByContents()) {
+    pages.push_back(entry.first->GetWeakPtr());
+  }
+  for (const auto& contents : pages) {
+    if (!contents || contents->IsBeingDestroyed()) {
+      continue;
+    }
+    auto* dialogs = javascript_dialogs::TabModalDialogManager::FromWebContents(
+        contents.get());
+    if (dialogs && dialogs->HasDialogOrPendingDialog()) {
+      dialogs->CloseDialogWithReason(
+          javascript_dialogs::TabModalDialogManager::DismissalCause::kCancelDialogsCalled);
+    }
+  }
+}
+
+void StopBrowserServices() {
+  Strays().Stop();
+  StopProfilePrefs();
   DropSparePages();
   DetachHostWindows();
-  MediaCaptureDevicesDispatcher::GetInstance()->GetMediaStreamCaptureIndicator()->RemoveObserver(&Captures());
+}
+
+// The last Browser has closed (or there were none). A cancelled quit must
+// never get here, since these services cannot be recreated in this session.
+void FinishBrowserShutdown() {
+  if (!g_quit.Commit()) {
+    return;
+  }
+  NSLog(@"Lan: quit: committed");
+  StopBrowserServices();
+  // Chrome stays alive while its browser-level DevTools pipe is connected.
+  if (g_cdp_write_fd >= 0) {
+    close(g_cdp_write_fd);
+    g_cdp_write_fd = -1;
+  }
+  // Releasing this pin may synchronously begin ending Chrome's run loop.
+  auto* keep_alive = g_keep_alive;
+  g_keep_alive = nullptr;
+  delete keep_alive;
+}
+
+void StopBridge() {
+  if (g_ready) {
+    // The normal terminating notification runs inside Chrome's main loop.
+    // On another exit path the loop may already be gone here; releasing
+    // its last keepalive then would try to quit a loop that is not running.
+    if (g_quit.Commit()) {
+      StopBrowserServices();
+    }
+    MediaCaptureDevicesDispatcher::GetInstance()->GetMediaStreamCaptureIndicator()->RemoveObserver(&Captures());
+  }
 }
 
 // MARK: Links Lan opens its own way
@@ -2029,7 +2088,7 @@ bool OpensSplitPane(LanBrowser* page, NSString* url, WindowOpenDisposition dispo
 // link (Shift-click: Chrome's new window). window.open with features (a sign-in pop-up) stays a pop-up.
 bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposition disposition, bool user_gesture) {
   LanBrowser* page = BrowserFor(source);
-  if (!page || g_quitting) {
+  if (!page || g_quit.IsClosing()) {
     return false;
   }
   NSString* url = NS(gurl.spec());
@@ -2126,6 +2185,10 @@ bool DownloadIntercept(content::WebContents* contents, const GURL& url) {
 }
 
 void RunReadyBlocks() {
+  g_prepare_browser_shutdown = &PrepareBrowserShutdown;
+  static base::NoDestructor<base::CallbackListSubscription> terminating_subscription(
+      browser_shutdown::AddAppTerminatingCallback(
+          base::BindOnce(&FinishBrowserShutdown)));
   g_page_activation = &PageActivation;
   g_translate_state = &TranslateState;
   g_key_event = &KeyEvent;
@@ -2413,7 +2476,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
   _pendingURL = [url copy];
   // Quitting: Chrome is tearing down (its profile manager may be gone); the page is never made, as with CEF.
-  if (g_quitting || !g_browser_process || !g_browser_process->profile_manager()) {
+  if (g_quit.IsClosing() || !g_browser_process || !g_browser_process->profile_manager()) {
     return self;
   }
   ProfileManager* profiles = g_browser_process->profile_manager();
@@ -2440,7 +2503,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 
 - (void)createPageInProfile:(Profile*)profile {
   // Quitting: Chrome is closing every Browser, and the app may still ask for a page as tabs lose theirs.
-  if (_isClosed || g_quitting) {
+  if (_isClosed || g_quit.IsClosing()) {
     return;
   }
   if (_isIncognito) {
@@ -3048,7 +3111,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 }
 
 - (void)pageDestroyed {
-  _closedByPage = !_closeRequested && !g_quitting;
+  _closedByPage = !_closeRequested && !g_quit.IsClosing();
   _session.reset();
   PagesByContents().erase(_contents.get());
   _observer.reset();
@@ -3101,7 +3164,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 }
 
 - (void)resumeFilterNavigation {
-  if (!_filterWaitingURL || !_contents || _isClosed || _closeRequested || g_quitting) {
+  if (!_filterWaitingURL || !_contents || _isClosed || _closeRequested || g_quit.IsClosing()) {
     return;
   }
   if ([self profileIsStartingFilters]) {
@@ -3323,7 +3386,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   _currentURL = [url copy];
   _pendingURL = [url copy];
   _pendingHistory = [history[@"history"] isKindOfClass:NSString.class] ? [history copy] : nil;
-  if (_spareContents && _spareProfile && !g_quitting) {
+  if (_spareContents && _spareProfile && !g_quit.IsClosing()) {
     Profile* profile = _spareProfile;
     _spareProfile = nullptr;
     // A background tab's spare is hidden before it loads, as a page made hidden is (#552). Chromium ignores a
@@ -4361,22 +4424,11 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 }
 
 + (void)closeAllBrowsersAndQuit {
-  if (g_quitting) {
+  if (!g_quit.RequestBrowserQuit()) {
     return;
   }
-  g_quitting = true;
-  Strays().Stop();
-  lan::DropSparePages();
-  lan::StopProfilePrefs();
-  lan::DetachHostWindows();
-  delete g_keep_alive;
-  g_keep_alive = nullptr;
-  // Chrome keeps running while a --remote-debugging-pipe client is attached: hang up.
-  if (g_cdp_write_fd >= 0) {
-    close(g_cdp_write_fd);
-    g_cdp_write_fd = -1;
-  }
-  // What Chrome's AppController does for Cmd-Q. (chrome::AttemptExit would send -terminate: back here.)
+  // Chromium can still ask a page whether to leave. Keep its services usable
+  // until the app-terminating notification commits the quit.
   chrome::CloseAllBrowsersAndQuit();
 }
 
@@ -4727,7 +4779,7 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
       restricted:(BOOL)restricted
       completion:(void (^)(NSInteger, NSString*, NSString*, NSString*))completion {
   GURL target(UTF8(url));
-  if (!g_ready || g_quitting || !target.is_valid()) {
+  if (!g_ready || g_quit.IsClosing() || !target.is_valid()) {
     completion(0, url, @"", @"");
     return;
   }
@@ -4742,7 +4794,7 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   LoadingProfiles().insert(dir);
   profiles->CreateProfileAsync(dir, base::BindOnce(^(Profile* loaded) {
                                  LoadingProfiles().erase(dir);
-                                 if (!loaded || g_quitting) {
+                                 if (!loaded || g_quit.IsClosing()) {
                                    done(0, url, @"", @"");
                                    return;
                                  }
@@ -4753,19 +4805,19 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
           profilePath:(NSString*)profilePath
              maxCount:(NSInteger)maxCount
            completion:(void (^)(NSArray<NSDictionary<NSString*, id>*>*))completion {
-  Profile* profile = (!g_ready || g_quitting)
+  Profile* profile = (!g_ready || g_quit.IsClosing())
                          ? nullptr
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   lan::SearchHistory(profile, text, maxCount, completion);
 }
 + (BOOL)deleteHistoryURL:(NSString*)url profilePath:(NSString*)profilePath {
-  Profile* profile = (!g_ready || g_quitting)
+  Profile* profile = (!g_ready || g_quit.IsClosing())
                          ? nullptr
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   return lan::DeleteHistoryURL(profile, url);
 }
 + (NSInteger)loadStateOfProfile:(NSString*)profilePath {
-  if (!g_ready || g_quitting) {
+  if (!g_ready || g_quit.IsClosing()) {
     return 0;
   }
   base::FilePath dir = ProfileDir(profilePath);
@@ -4779,7 +4831,7 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 
 // A loaded profile (nil path: Default), or nullptr: these never load one.
 + (Profile*)loadedProfile:(NSString*)profilePath {
-  if (!g_ready || g_quitting) {
+  if (!g_ready || g_quit.IsClosing()) {
     return nullptr;
   }
   return g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
@@ -4810,13 +4862,13 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   lan::SetWebsiteAppearanceHandler(handler);
 }
 + (NSString*)secureDNSMode {
-  return g_quitting ? nil : lan::SecureDNSPreference("dns_over_https.mode");
+  return g_quit.IsClosing() ? nil : lan::SecureDNSPreference("dns_over_https.mode");
 }
 + (NSString*)secureDNSTemplates {
-  return g_quitting ? nil : lan::SecureDNSPreference("dns_over_https.templates");
+  return g_quit.IsClosing() ? nil : lan::SecureDNSPreference("dns_over_https.templates");
 }
 + (BOOL)setSecureDNSMode:(NSString*)mode templates:(NSString*)templates {
-  return !g_quitting && lan::SetSecureDNS(mode, templates);
+  return !g_quit.IsClosing() && lan::SetSecureDNS(mode, templates);
 }
 + (BOOL)secureDNSIsManaged {
   return lan::SecureDNSIsManaged();
@@ -5112,22 +5164,41 @@ void DropFirstResponderAfterResigningException() {
   [super sendEvent:event];
 }
 
-// Give Lan's delegate a chance to cancel Cmd-Q, a Dock quit or logout. The superclass would ask Chrome's
-// AppController, which Lan doesn't create. Once the delegate agrees, close every page and return from ChromeMain.
+// The embedder saves data before it allows a quit. AppKit's default termination
+// implementation exits the process, so Chrome must own the closing and teardown.
 - (void)terminate:(id)sender {
-  id<NSApplicationDelegate> delegate = self.delegate;
-  if ([delegate respondsToSelector:@selector(applicationShouldTerminate:)] &&
-      [delegate applicationShouldTerminate:self] == NSTerminateCancel) {
+  if (!g_quit.BeginDelegateRequest()) {
     return;
   }
-  [LanCEFRuntime closeAllBrowsersAndQuit];
+  id<NSApplicationDelegate> delegate = self.delegate;
+  NSApplicationTerminateReply answer = NSTerminateNow;
+  if ([delegate respondsToSelector:@selector(applicationShouldTerminate:)]) {
+    answer = [delegate applicationShouldTerminate:self];
+  }
+  lan::QuitState::DelegateReply reply = lan::QuitState::DelegateReply::kCancel;
+  switch (answer) {
+    case NSTerminateCancel:
+      break;
+    case NSTerminateLater:
+      reply = lan::QuitState::DelegateReply::kLater;
+      break;
+    case NSTerminateNow:
+      reply = lan::QuitState::DelegateReply::kNow;
+      break;
+  }
+  if (g_quit.AnswerDelegate(reply)) {
+    [LanCEFRuntime closeAllBrowsersAndQuit];
+  }
+}
+
+- (void)replyToApplicationShouldTerminate:(BOOL)shouldTerminate {
+  if (g_quit.ReplyToDeferredRequest(shouldTerminate)) {
+    [LanCEFRuntime closeAllBrowsersAndQuit];
+  }
 }
 
 - (void)cancelTerminate:(id)sender {
-  g_quitting = false;
-  if (!g_keep_alive) {
-    g_keep_alive = new ScopedKeepAlive(KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
-  }
+  g_quit.Cancel();
 }
 
 @end

@@ -1,0 +1,29 @@
+diff --git a/chrome/browser/lifetime/browser_close_manager.cc b/chrome/browser/lifetime/browser_close_manager.cc
+--- a/chrome/browser/lifetime/browser_close_manager.cc
++++ b/chrome/browser/lifetime/browser_close_manager.cc
+@@ -38,8 +38,9 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/chrome_browser_application_mac.h"
++#include "chrome/browser/lan_engine_hooks.h"
+ #endif
+ 
+ namespace {
+ 
+@@ -198,8 +199,15 @@
+   }
+ }
+ 
+ void BrowserCloseManager::CloseBrowsers() {
++#if BUILDFLAG(IS_MAC)
++  // Lan's ordinary page-modal sheets must be dismissed while their tabs
++  // remain alive. The beforeunload checks have already accepted the quit.
++  if (browser_shutdown::IsTryingToQuit() && lan::g_prepare_browser_shutdown) {
++    lan::g_prepare_browser_shutdown();
++  }
++#endif
+ #if BUILDFLAG(ENABLE_SESSION_SERVICE)
+   // Before we close the browsers shutdown all session services. That way an
+   // exit can restore all browsers open before exiting.
+   ProfileManager::ShutdownSessionServices();

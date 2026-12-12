@@ -21,6 +21,7 @@ source_set("core") {
     "permission_prompt.mm",
     "profile_prefs.h",
     "profile_prefs.mm",
+    "quit_state.h",
     "spike_checks.h",
     "spike_checks.mm",
   ]
@@ -40,6 +41,8 @@ source_set("core") {
     "//chrome/browser/ui/browser_window:create_browser_window",
     "//chrome/browser/ui/extensions:extensions",
     "//chrome/browser/lifetime:lifetime",
+    "//chrome/browser/lifetime:termination_notification",
+    "//components/javascript_dialogs",
     "//chrome/browser/ui:browser_tabstrip",
     "//url",
     "//chrome/browser/ui:browser_commands",

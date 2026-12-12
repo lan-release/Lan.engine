@@ -49,6 +49,11 @@ inline ExtraPartsFactory g_extra_parts_factory = nullptr;
 // (NSApp's delegate in Chrome) and Chrome's main menu are never made (chrome_browser_main_mac.mm).
 inline bool g_embedder_owns_app = false;
 
+// Chromium has finished its beforeunload checks and is about to close browser
+// windows. The embedder can dismiss its ordinary page-modal dialogs here,
+// while their tabs and native views still exist.
+inline void (*g_prepare_browser_shutdown)() = nullptr;
+
 // A page asked to come to the front: an extension (chrome.tabs.update with active: true, or chrome.windows.update
 // with focused: true for its window's active tab; by_page false) or the page itself (window.focus(), clients.focus()
 // after a notification click). Lan selects its tab; Chrome's window never shows (patches/page-activate.patch,

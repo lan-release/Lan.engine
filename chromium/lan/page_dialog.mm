@@ -43,8 +43,12 @@ class PageDialog final : public javascript_dialogs::TabModalDialogView,
 
   void CloseDialogWithoutCallback() override {
     scoped_refptr<PageDialog> keep_alive(this);
-    modal_.reset();
+    // The manager already resolved the dialog. Remove its completion and sheet
+    // before releasing the tab's modal token, which can notify other observers.
+    reply_.Reset();
+    force_close_.Reset();
     [sheet_ close];
+    modal_.reset();
   }
 
   std::u16string GetUserInput() override {
@@ -56,11 +60,16 @@ class PageDialog final : public javascript_dialogs::TabModalDialogView,
   ~PageDialog() override = default;
 
   void DidEnd(NSModalResponse response) {
+    scoped_refptr<PageDialog> keep_alive(this);
     modal_.reset();
     if (response == NSAlertFirstButtonReturn || response == NSAlertSecondButtonReturn) {
       const bool accept = response == NSAlertFirstButtonReturn;
-      std::move(reply_).Run(accept, accept ? GetUserInput() : std::u16string());
-    } else {
+      force_close_.Reset();
+      if (reply_) {
+        std::move(reply_).Run(accept, accept ? GetUserInput() : std::u16string());
+      }
+    } else if (force_close_) {
+      reply_.Reset();
       std::move(force_close_).Run();
     }
   }
