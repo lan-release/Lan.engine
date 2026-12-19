@@ -56,6 +56,7 @@
 #include "base/version_info/version_info.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/grit/generated_resources.h"
@@ -1224,6 +1225,15 @@ void DownloadPath(download::DownloadItem* item,
   }
   NSString* profile = browser && !browser.isIncognito ? browser.profilePath : nil;
   NSString* name = NS(suggested.BaseName().value());
+  // Extension downloads can name subfolders. Pass only paths relative to this
+  // profile's Downloads folder, so Lan can place them under its chosen folder.
+  if (auto* context = content::DownloadItemUtils::GetBrowserContext(item)) {
+    base::FilePath relative;
+    if (DownloadPrefs::FromBrowserContext(context)->DownloadPath().AppendRelativePath(suggested, &relative) &&
+        !relative.empty()) {
+      name = NS(relative.value());
+    }
+  }
   __block base::OnceCallback<void(std::optional<base::FilePath>)> answer = std::move(done);
   g_download_destination_handler(profile, name.length ? name : @"download", ^(NSString* path) {
     if (answer) {
@@ -1520,6 +1530,9 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
       [page showDevToolsInspectingPoint:NSMakePoint(params.x, params.y)];
       return true;
     default:
+      // Chromium runs commands such as Reload on the active tab. A context
+      // click in a Little Window can leave the main window focused.
+      [page makeChromeActiveTab];
       return false;
   }
 }
@@ -4673,6 +4686,9 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     @"IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW" : @(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW),
     @"IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD" : @(IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD),
     @"IDC_CONTENT_CONTEXT_COPYLINKLOCATION" : @(IDC_CONTENT_CONTEXT_COPYLINKLOCATION),
+    @"IDC_RELOAD" : @(IDC_RELOAD),
+    @"IDC_BACK" : @(IDC_BACK),
+    @"IDC_FORWARD" : @(IDC_FORWARD),
   };
   NSNumber* command = commands[name];
   g_next_page_menu_command = command ? command.intValue : -1;

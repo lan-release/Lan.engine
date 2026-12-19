@@ -1,6 +1,6 @@
 {
-  "chromium_version": "159.0.8154.108",
-  "chromium_revision": "f26d35916422bec2c3e3f8447eb6ecd068c43095",
+  "chromium_version": "159.0.8154.113",
+  "chromium_revision": "d5259508ce2741a8a95a777bc5322901f84ffbf2",
   "backports": [
     {
       "cve": "CVE-2026-141848",
