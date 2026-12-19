@@ -10,7 +10,7 @@
 
 namespace lan {
 
-// Asks Lan's app: the requesting origin and LanCEF.h's `kinds` bits; `answer` once decided.
+// Asks Lan's app: the requesting origin and LanEngine.h's `kinds` bits; `answer` once decided.
 using PermissionAsker = void (^)(NSString* origin, NSUInteger kinds, void (^answer)(BOOL allowed));
 // Chrome dropped the request before the app answered.
 using PermissionWithdrawn = void (^)(void);

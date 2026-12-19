@@ -31,7 +31,7 @@ using permissions::RequestType;
 // The requests a Lan prompt is answering, while its Accept or Deny runs.
 const permissions::PermissionPrompt::Delegate* g_answering = nullptr;
 
-// Chrome's request types as LanCEF.h's `kinds` bits, the CEF bridge's kPermissionKinds: 1 camera, 2 microphone,
+// Chrome's request types as LanEngine.h's `kinds` bits, the CEF bridge's kPermissionKinds: 1 camera, 2 microphone,
 // 4 location, 8 notifications, 16 a type with no bit, and from 1 << 5 Chrome's other types.
 NSUInteger KindOf(RequestType type) {
   switch (type) {

@@ -48,7 +48,7 @@ cat > "$app/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 xcrun --sdk macosx clang -arch "$arch" -mmacosx-version-min=14.0 -fobjc-arc \
-  -I "$repo/chromium/lan" "$repo/examples/preview/main.m" -framework Cocoa \
+  -I "$repo/chromium/lan" "$repo/examples/preview/main.m" -framework Cocoa -lsqlite3 \
   -F "$app/Frameworks" -framework "$name" -o "$app/MacOS/LanEnginePreview"
 codesign --force --sign - "$stage/LanEnginePreview.app"
 LAN_PREVIEW_MODE="$mode" LAN_PREVIEW_PROFILE="$stage/profile" LAN_PREVIEW_SCREENSHOT="$work/preview.png" \

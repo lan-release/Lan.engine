@@ -4,7 +4,7 @@
 
 // The classes are exported from Chrome's framework, which hides everything else.
 #define LAN_EXPORT __attribute__((visibility("default")))
-// The Chromium bridge supplies its own NSApplication subclass here. CEF uses the AppKit default.
+// The framework uses BrowserCrApplication. The app only needs its public NSApplication interface.
 #ifndef LAN_APPLICATION_SUPERCLASS
 #define LAN_APPLICATION_SUPERCLASS NSApplication
 #endif
@@ -116,10 +116,10 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// a nil URL) so the popup keeps its opener relationship, or nil to block it.
 - (nullable LanBrowser *)browser:(LanBrowser *)browser popupHostForURL:(NSString *)url inBackground:(BOOL)background;
 /// Return a view to host DevTools in (Lan docks it inside the content card);
-/// nil makes CEF open its own DevTools window.
+/// nil leaves the DevTools window to Chromium.
 - (nullable NSView *)devToolsHostViewForBrowser:(LanBrowser *)browser;
 /// DevTools was created for docking (a host view was returned): `view.window`
-/// is CEF's hidden Alloy window, to be attached as a child window.
+/// is the window to attach as a child window.
 - (void)browser:(LanBrowser *)browser didCreateDevToolsView:(NSView *)view;
 /// The DevTools browser closed (either mode).
 - (void)browserDidCloseDevTools:(LanBrowser *)browser;
@@ -137,9 +137,8 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 - (BOOL)browser:(LanBrowser *)browser handleUnhandledKeyEvent:(NSEvent *)event;
 - (void)browser:(LanBrowser *)browser didUpdateDownload:(LanDownloadInfo *)download;
 /// Ask the user. `kinds` is a bitmask: 1 = camera, 2 = microphone,
-/// 4 = location, 8 = notifications, 16 = a type LanCEF has no bit for, and from
-/// 1 << 5 Chrome's other types (kPermissionKinds in LanCEF.mm, worded by LanCore's
-/// PermissionPrompt).
+/// 4 = location, 8 = notifications, 16 = an unknown type. Other types start at
+/// 1 << 5. See permission_prompt.mm and LanCore's PermissionPrompt.
 - (void)browser:(LanBrowser *)browser requestsPermissionForOrigin:(NSString *)origin kinds:(NSUInteger)kinds completion:(void (^)(BOOL allowed))completion;
 - (void)browserDidReceiveFocus:(LanBrowser *)browser;
 - (void)browserDidClose:(LanBrowser *)browser;
@@ -195,6 +194,10 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// Chromium dropped the page's permission request before Lan answered it (the page navigated or
 /// closed, or a newer request replaced it): its sheet should go, and its completion does nothing.
 - (void)browserWithdrewPermissionRequest:(LanBrowser *)browser;
+/// Engines with native password prompts can ask Lan to show its sheet. Return a cancellation
+/// block, or nil to leave the prompt to Chromium. Answers use PasswordSavePrompt.Answer.
+- (void (^_Nullable)(void))browser:(LanBrowser *)browser asksPasswordSave:(NSDictionary<NSString *, id> *)prompt
+    completion:(void (^)(NSInteger answer))completion;
 /// A page made with a saved history (-initWithFrame:…history:): `count` entries went in, or
 /// `error` says why none did and the page loaded its address instead.
 - (void)browser:(LanBrowser *)browser didRestoreHistoryEntries:(NSInteger)count error:(nullable NSString *)error;
@@ -210,7 +213,7 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// `browser:didChangeAudible:` hold a quiet page audible.
 - (void)browser:(LanBrowser *)browser didChangeSoundPlaying:(BOOL)playing;
 /// Chrome's bars over the page changed (`infoBars`): "<extension> started debugging this browser" and the other
-/// yes/no bars Chrome shows in a tab. Only the Chromium engine reports them; on CEF Chrome draws its own.
+/// yes/no bars Chrome shows in a tab.
 - (void)browser:(LanBrowser *)browser didChangeInfoBars:(NSArray<NSDictionary<NSString *, id> *> *)infoBars;
 /// `hasCommittedLoad` changed: the main frame committed, or a new navigation started.
 - (void)browser:(LanBrowser *)browser didChangeCommittedLoad:(BOOL)committed;
@@ -259,7 +262,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// Embedded (Alloy) hosting: a plain NSView that owns the Chromium view. Put
 /// it in your hierarchy and size it; Chromium follows.
 @property (nonatomic, readonly) NSView *containerView;
-/// Chrome-style hosting (see +[LanCEFRuntime setChromeHosting:]): the page
+/// Chrome-style hosting (see +[LanEngineRuntime setChromeHosting:]): the page
 /// lives in its own frameless Chrome window, delivered through
 /// -browser:didCreateHostWindow:. Attach it as a child window and size it.
 @property (nonatomic, readonly, nullable) NSWindow *hostWindow;
@@ -286,7 +289,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 @property (nonatomic, readonly, nullable) NSWindow *devToolsWindow;
 /// Anything you want to hang on the browser (Swift stores the tab id).
 @property (nonatomic, strong, nullable) id userInfo;
-/// Runs in the shared off-the-record profile (+[LanCEFRuntime endIncognitoSession]).
+/// Runs in the shared off-the-record profile (+[LanEngineRuntime endIncognitoSession]).
 @property (nonatomic, readonly) BOOL isIncognito;
 /// Windowless page used by Easels and tests. The legacy selector/flag names are part of the engine ABI.
 @property (nonatomic, readonly) BOOL isAgent;
@@ -307,7 +310,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 @property (nonatomic, readonly, copy, nullable) NSString *profilePath;
 
 /// Pass a URL to create a browser now. Pass nil to create a popup host that
-/// adopts the next popup CEF gives it (see -browser:popupHostForURL:...).
+/// adopts the next popup Chromium gives it (see -browser:popupHostForURL:...).
 - (instancetype)initWithFrame:(NSRect)frame url:(nullable NSString *)url delegate:(nullable id<LanBrowserDelegate>)delegate;
 - (instancetype)initWithFrame:(NSRect)frame url:(nullable NSString *)url delegate:(nullable id<LanBrowserDelegate>)delegate
                     incognito:(BOOL)incognito;
@@ -319,6 +322,11 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// gives undefined, and `runtime.getContexts()` lists it as SIDE_PANEL (GitHub #265).
 - (instancetype)initWithFrame:(NSRect)frame extensionSidePanelURL:(NSString *)url
                      delegate:(nullable id<LanBrowserDelegate>)delegate profilePath:(nullable NSString *)profilePath;
+/// Copy history and session storage from a live page at this URL in the same profile.
+/// If the page has closed, navigated or belongs to another browsing context, load only the URL.
+- (instancetype)initWithFrame:(NSRect)frame url:(NSString *)url delegate:(nullable id<LanBrowserDelegate>)delegate
+                    incognito:(BOOL)incognito profilePath:(nullable NSString *)profilePath
+                  duplicating:(LanBrowser *)source;
 /// A page that opens with a saved back and forward list (GitHub #273): `history` is what
 /// Lan.getHistory returned ({"history": base64, "index": n}). The page is made without an
 /// address, the list goes in before anything loads, and the current entry loads; if the list
@@ -350,12 +358,11 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (void)exitFullscreen;
 /// The page holds the keyboard with Esc in it (navigator.keyboard.lock() in full screen: a cloud desktop, a game).
 /// A press of Esc is then the page's, and only holding it leaves full screen, which Chrome does itself (its
-/// KeyboardLockController). NO on CEF and in WebKit.
+/// KeyboardLockController). NO in WebKit.
 @property (nonatomic, readonly) BOOL holdsEscapeKey;
 - (void)setFocused:(BOOL)focused;
 /// Chrome's bars over the page, top first: `id` (NSNumber), `message`, `ok` and `cancel` (button titles, when the
-/// bar has them), `link` (its link's title, when it has one) and `closeable` (an NSNumber: it has a ✕). Empty on
-/// CEF, which draws Chrome's own.
+/// bar has them), `link` (its link's title, when it has one) and `closeable` (an NSNumber: it has a ✕).
 @property (nonatomic, readonly) NSArray<NSDictionary<NSString *, id> *> *infoBars;
 /// A press on a bar of `infoBars`: "ok", "cancel", "link" or "close".
 - (void)infoBar:(NSInteger)identifier action:(NSString *)action;
@@ -379,7 +386,6 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (void)stopFinding:(BOOL)clearSelection;
 /// A Boost's colours (#602): the page draws every colour but its images through Arc's colorize, 6 comma-separated
 /// numbers (Boost.tint); nil or empty for none. Also for a page Chromium hasn't made yet.
-/// The engine only: CEF ignores it and its pages keep the Boost's CSS filter.
 - (void)setBoostTint:(nullable NSString *)tint;
 /// Mutes the page, also one Chromium hasn't made yet: it starts muted (#387).
 - (void)setAudioMuted:(BOOL)muted;
@@ -414,8 +420,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// (Chromium's media session isn't controllable): a sound under 5 s, such as a notification
 /// ding, or Web Audio alone. The sidebar player makes no card for it, as Arc (#411).
 @property (nonatomic, readonly) BOOL hasUncontrollableSound;
-/// The engine sends `browser:didChangeMediaSessionState:controllable:` (Chrome's framework does,
-/// CEF and WebKit pages don't).
+/// The engine sends `browser:didChangeMediaSessionState:controllable:` (WebKit pages don't).
 @property (nonatomic, readonly) BOOL reportsMediaSession;
 /// Play/pause the video in the Picture in Picture window.
 - (void)togglePictureInPicturePlayback;
@@ -453,7 +458,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (BOOL)uninstallExtension:(NSString *)extensionID NS_SWIFT_NAME(uninstallExtension(_:));
 /// "Always allow `origin` to open links of this type in the associated app" for `scheme`, kept in this page's profile as
 /// Chrome's external protocol dialog keeps it: that origin then opens the app without asking (GitHub #785). Only an
-/// origin Chrome may remember (appLinkOriginIsRememberable). Engine only; the CEF bridge does nothing.
+/// origin Chrome may remember (appLinkOriginIsRememberable).
 - (void)allowAppLinkScheme:(NSString *)scheme fromOrigin:(NSString *)origin NS_SWIFT_NAME(allowAppLink(scheme:fromOrigin:));
 - (void)executeJavaScript:(NSString *)script;
 /// Asks the page for its background colour again (-browser:didReportBackgroundColor:);
@@ -484,7 +489,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (void)close;
 @end
 
-LAN_EXPORT @interface LanCEFRuntime : NSObject
+LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Call once, after NSApplication exists, before creating browsers.
 /// Experiment: a Chrome-style (extension-capable) Views window; the handler gets its NSWindow.
 + (void)spikeChromeWindowWithURL:(NSString *)url handler:(void (^)(NSWindow *))handler;
@@ -492,13 +497,13 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// DevTools) instead of embedded Alloy views. Set before any browser exists.
 + (void)setChromeHosting:(BOOL)enabled;
 + (BOOL)chromeHosting;
-/// Whether pages can be made ahead for the next tab (SparePages): CEF's Chrome-style hosting and the Chromium engine.
+/// Whether pages can be made ahead for the next tab (SparePages).
 + (BOOL)supportsSparePages;
 /// The "Open Link in New Tab" item at the top of a page's context menu: its title and whether it
 /// opens its tab in the background. Read when a menu opens.
 + (void)setLinkMenuTitle:(NSString *)title opensInBackground:(BOOL)background;
 /// One of Chromium's strings in the language Chromium runs in, as its resource bundle has it
-/// (`$1` where a name goes, `&` before a mnemonic); nil before CEF is up. Chromium 159 has no
+/// (`$1` where a name goes, `&` before a mnemonic); nil before Chromium is ready. Chromium 159 has no
 /// "Search $1 for Image": SearchWebForImage is that English template when Chromium runs in English, else nil.
 + (nullable NSString *)chromiumString:(LanChromiumString)string;
 /// Gets the Google Lens item's title when an image's menu opens (main thread) and gives the title
@@ -507,8 +512,7 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// Run in every frame of every page browser before the page's own scripts (and once in the
 /// document already loaded): `script` in the page's world, `isolatedScript` in the isolated
 /// world named `world` (invisible to the page). Set before browsers are created; set again (the filter
-/// lists' scriptlets changed, #845), pages already open run the new scripts from their next document on
-/// (the Chromium engine; CEF pages keep theirs until they are made again).
+/// lists' scriptlets changed, #845), pages already open run the new scripts from their next document on.
 + (void)setDocumentStartScript:(NSString *)script isolatedScript:(NSString *)isolatedScript world:(NSString *)world;
 /// Third-party ad and tracker blocking: subresource and subframe requests whose host
 /// (or a parent domain) is on the blocked list are cancelled when they are third-party
@@ -535,7 +539,7 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 @property (class, nonatomic, readonly) NSInteger websiteAppearance;
 /// Chrome's own Mode (chrome://settings/appearance) is the same setting: a choice made there
 /// calls `handler` on the main thread with its mode (0, 1 or 2, as above), and every profile
-/// already shows it (#630). Lan's own setWebsiteAppearance: doesn't call it. Not on CEF.
+/// already shows it (#630). Lan's own setWebsiteAppearance: doesn't call it.
 + (void)setWebsiteAppearanceChangeHandler:(nullable void (^)(NSInteger mode))handler;
 /// Chromium's secure DNS setting (chrome://settings/security), app-wide in Local State:
 /// `dns_over_https.mode` and `dns_over_https.templates` as Chromium holds them now. nil
@@ -564,7 +568,7 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// for each in the same order the profile folders that load it ("Default|Profile <id>", "*"
 /// for every profile), comma-separated; nil when every one loads in every profile.
 + (void)setExtensionPaths:(NSArray<NSString *> *)paths profiles:(nullable NSString *)profiles;
-/// `locale` is Chromium's application locale ("zh-CN"); nil leaves CEF's en-US.
+/// `locale` is Chromium's application locale ("zh-CN"); nil uses the default locale.
 + (BOOL)initializeWithCachePath:(NSString *)cachePath
                  userAgentProduct:(NSString *)product
                           logPath:(NSString *)logPath
@@ -572,12 +576,11 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
                    useChromeStyle:(BOOL)useChromeStyle
                   useMockKeychain:(BOOL)useMockKeychain;
 /// Chromium features to turn on at start beside the engine's own (ChromiumStartFeatures), set before
-/// -runMessageLoop. The CEF bridge ignores them.
+/// -runMessageLoop.
 + (void)setEnabledFeatures:(NSArray<NSString *> *)features;
 /// Runs the Chromium-integrated AppKit run loop. Returns after -quitMessageLoop.
 + (void)runMessageLoop;
-/// Runs `block` once Chromium is up and before the app finishes launching: at once with CEF (initialize
-/// starts Chromium), from inside -runMessageLoop with Chrome's framework (ChromeMain starts it there).
+/// Runs `block` once Chromium is up and before the app finishes launching, inside +runMessageLoop.
 + (void)whenReady:(void (^)(void))block;
 + (void)quitMessageLoop;
 + (void)shutdown;
@@ -587,8 +590,8 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// The last incognito window closed: the next incognito page starts a fresh
 /// off-the-record profile (no cookies or storage carried over).
 + (void)endIncognitoSession;
-/// YES when another Lan is running and was told about this launch (exit quietly): after initialize
-/// fails with CEF, after -runMessageLoop returns with Chrome's framework.
+/// YES when another Lan is running and was told about this launch (exit quietly).
+/// Read after +runMessageLoop returns.
 + (BOOL)anotherInstanceWasNotified;
 /// Called in the running instance when another launch is handed over.
 + (void)setRelaunchHandler:(void (^)(NSArray<NSString *> *urls))handler;
@@ -660,7 +663,7 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// onto the screen, the ones that came up off every Lan window, and the last of those (GitHub #774).
 @property (class, nonatomic, readonly) NSString *pageWindowsReadout;
 /// "element=<0|1> shown=<0|1>" per profile's hidden Browser on the engine: whether Chrome finds the browser element its
-/// Settings look for, for lan://debug?hostBrowserView=. "no engine" on CEF.
+/// Settings look for, for lan://debug?hostBrowserView=.
 @property (class, nonatomic, readonly) NSString *pageHostBrowserViewReadout;
 /// Hides or restores each page host's view. clear-browsing-data-cancel.scenario hides it to exercise the
 /// Settings dialog when Chrome can't find its browser element. Only the Chromium engine has these views.
@@ -704,27 +707,27 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// Shared extensions (GitHub discussion #595): by profile folder name ("Default", "Profile <id>"), the extensions Lan
 /// keeps installed there. Chrome can't remove them then (chrome://extensions has no Remove, chrome.management.uninstall
 /// and the Web Store's "Remove from Chrome" are refused) and chrome://extensions says "Managed by Lan". Replaces the
-/// whole map; a profile that loads later takes its list as it loads. Does nothing on CEF.
+/// whole map; a profile that loads later takes its list as it loads.
 + (void)setManagedExtensionIDs:(NSDictionary<NSString *, NSArray<NSString *> *> *)idsByProfile;
 /// Installs a Chrome Web Store extension in a loaded profile (nil profilePath is Default), as Lan.installFromWebStore
 /// does in a page's: the store's signed CRX, no prompt, and the store's version may not ask for more than
 /// `manifestJSON` (the copy the person has). The completion gets nil once it is installed (or already was), else why
-/// not, on the main queue. This doesn't load the profile. Fails on CEF.
+/// not, on the main queue. This doesn't load the profile.
 + (void)installWebStoreExtension:(NSString *)extensionID manifest:(NSString *)manifestJSON
                      profilePath:(nullable NSString *)profilePath
                       completion:(void (^)(NSString * _Nullable error))completion;
 /// Uninstalls an extension from a loaded profile (nil profilePath is Default) with its data, as chrome://extensions'
 /// Remove does, without asking. NO when the profile hasn't loaded (this doesn't load it), the extension isn't there,
-/// or a policy keeps it: take it out of setManagedExtensionIDs first. NO on CEF.
+/// or a policy keeps it: take it out of setManagedExtensionIDs first.
 + (BOOL)uninstallExtension:(NSString *)extensionID profilePath:(nullable NSString *)profilePath
     NS_SWIFT_NAME(uninstallExtension(_:profilePath:));
 /// Shared extensions whose data comes from one profile (discussion #595's follow-up): by extension ID, a dictionary
 /// with "home" (the profile folder it was set up in) and "profiles" (the folders sharing it, home among them). In those
 /// profiles the extension's chrome.storage.local and .sync read and write the home's, and storage.onChanged reaches it
-/// in all of them; websites' cookies and logins stay each profile's own. Replaces the whole map. Does nothing on CEF.
+/// in all of them; websites' cookies and logins stay each profile's own. Replaces the whole map.
 + (void)setSharedExtensionStorage:(NSDictionary<NSString *, NSDictionary<NSString *, id> *> *)homes;
 /// Turns an extension on or off in a loaded profile (nil profilePath is Default), as chrome://extensions' switch does.
-/// NO when the profile hasn't loaded (this doesn't load it) or the extension isn't there. NO on CEF.
+/// NO when the profile hasn't loaded (this doesn't load it) or the extension isn't there.
 + (BOOL)setExtensionEnabled:(NSString *)extensionID enabled:(BOOL)enabled profilePath:(nullable NSString *)profilePath
     NS_SWIFT_NAME(setExtensionEnabled(_:enabled:profilePath:));
 /// A profile's pref as Chromium holds it now (nil profilePath is Default), as JSON: how Lan reads
@@ -748,6 +751,10 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 /// Arc's command bar Delete Suggestion does (GitHub #779). NO when the profile hasn't loaded or `url` isn't an
 /// address; this doesn't load the profile.
 + (BOOL)deleteHistoryURL:(NSString *)url profilePath:(nullable NSString *)profilePath;
+/// Import pages from a read-only SQLite copy, skipping URLs already in history.
+/// Completion reports the count added, -1 for unreadable input or missing history, or -2 to retry later.
++ (void)importHistoryFrom:(NSString *)database query:(NSString *)query profilePath:(nullable NSString *)profilePath
+               completion:(void (^)(NSInteger added))completion;
 /// Whether a profile (nil is Default) has loaded in this session: 2 ready, 1 loading (its prefs are being
 /// read), 0 not asked for, so nothing in this process has its Preferences file open.
 + (NSInteger)loadStateOfProfile:(nullable NSString *)profilePath;
@@ -758,8 +765,7 @@ LAN_EXPORT @interface LanCEFRuntime : NSObject
 + (void)setExtensionSettingsChangeHandler:(nullable void (^)(void))handler;
 @end
 
-/// NSApplication subclass CEF requires (CefAppProtocol). Set as
-/// NSPrincipalClass and created with +sharedApplication before anything else.
+/// Set LanApplication as NSPrincipalClass and call +sharedApplication before starting the engine.
 LAN_EXPORT @interface LanApplication : LAN_APPLICATION_SUPERCLASS
 /// How many requests to bring Lan to the front, made while it was in the background, went
 /// through (a background test copy counts them, then refuses them all).
@@ -769,7 +775,7 @@ LAN_EXPORT @interface LanApplication : LAN_APPLICATION_SUPERCLASS
 /// Calls `[parent addChildWindow:child ordered:place]` and `[child orderFront:nil]`. On a macOS 27.0 beta,
 /// attaching Lan's Picture in Picture overlay made a remote view raise an exception that Swift couldn't catch
 /// (pip-attach-throws.scenario). Returns the exception's name and reason, or nil on success.
-/// Implementations live in ChromiumEngine.m and LanCEF.mm.
+/// Implemented in the app's ChromiumEngine.m.
 FOUNDATION_EXTERN NSString *_Nullable LanAttachChildWindow(NSWindow *parent, NSWindow *child, NSWindowOrderingMode place)
     NS_SWIFT_NAME(lanAttachChildWindow(_:_:ordered:));
 

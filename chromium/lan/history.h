@@ -21,6 +21,13 @@ void SearchHistory(Profile* profile, NSString* text, NSInteger max_count, Histor
 // the profile has no history service or `url` isn't a valid address.
 bool DeleteHistoryURL(Profile* profile, NSString* url);
 
+// Read the app's SQLite copy in batches (#1726, #1761). The query returns URL, title, visit count,
+// typed count and last visit (microseconds since 1601), newest first. Existing URLs stay untouched so
+// a file left over at quit can be resumed. On the main queue, report the number added, -1 for an
+// unreadable source or missing history, or -2 to keep the file for a later attempt.
+using HistoryImportDone = void (^)(NSInteger added);
+void ImportHistory(Profile* profile, NSString* database, NSString* query, HistoryImportDone done);
+
 }  // namespace lan
 
 #endif  // LAN_HISTORY_H_

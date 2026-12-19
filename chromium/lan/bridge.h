@@ -17,7 +17,7 @@ namespace lan {
 // ChromeMain records a successful single-instance handoff before folding normal exits into zero.
 inline bool g_another_instance_was_notified = false;
 
-// Chrome is up (PostBrowserStart): runs what Lan's app asked for with +[LanCEFRuntime whenReady:].
+// Chrome is up (PostBrowserStart): runs what Lan's app asked for with +[LanEngineRuntime whenReady:].
 void RunReadyBlocks();
 
 // Chrome's main loop ended (PostMainMessageLoopRun): the bridge lets go of what it watches before Chrome tears it

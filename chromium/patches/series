@@ -26,6 +26,7 @@ lan-keys.patch
 lan-downloads.patch
 lan-permissions.patch
 lan-permission-tabs.patch
+lan-password-save-prompt.patch
 lan-fullscreen-status.patch
 lan-devtools.patch
 lan-download-tabs.patch

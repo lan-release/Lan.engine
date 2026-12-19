@@ -2,7 +2,7 @@
 
 source_set("core") {
   sources = [
-    "LanCEF.h",
+    "LanEngine.h",
     "LanContentBlocker.h",
     "bridge.h",
     "bridge.mm",
@@ -17,6 +17,8 @@ source_set("core") {
     "engine_main.mm",
     "page_protocol.h",
     "page_protocol.mm",
+    "password_prompt.h",
+    "password_prompt.mm",
     "permission_prompt.h",
     "permission_prompt.mm",
     "profile_prefs.h",
@@ -33,6 +35,9 @@ source_set("core") {
     "//chrome/browser/profiles:profile",
     "//chrome/browser/permissions/system",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/passwords",
+    "//chrome/browser/ui/passwords/bubble_controllers",
+    "//chrome/browser/ui/views/location_bar",
     "//chrome/browser/ui/exclusive_access",
     "//chrome/browser/ui/tabs:tab_strip",
     "//content/public/browser",
@@ -82,6 +87,7 @@ source_set("core") {
     "//components/history/core/browser",
     "//components/keyed_service/core",
     "//components/query_parser",
+    "//sql",
     "//components/url_formatter",
   ]
 }

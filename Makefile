@@ -7,7 +7,7 @@ help:
 	@echo "make apply    Apply Lan's changes to the pinned checkout"
 	@echo "make build    Build the native framework and browser shell"
 	@echo "make verify   Check the built framework's identity, CPU and native exports"
-	@echo "make smoke    Check page rendering and Lan.getHistory using the native bridge"
+	@echo "make smoke    Check rendering, tab duplication, history import and password prompt API"
 	@echo "make package  Write the framework archive, checksum and security manifest to dist/"
 	@echo "make preview  Open an interactive AppKit window using the built framework"
 	@echo "make output-dir  Print the local GN output path for the current architecture"

@@ -1,10 +1,10 @@
 // Third-party ad and tracker blocking: the domain matching behind
-// +[LanCEFRuntime setContentBlockingEnabled:]. Plain C++ with no CEF or Cocoa
+// +[LanEngineRuntime setContentBlockingEnabled:]. Plain C++ with no Chromium or Cocoa
 // dependency so it can be tested on its own.
 //
 // A request is blocked when its host, or any parent domain of it, is on the
 // list and the request is third-party to the top-level page. Lookups run on
-// CEF's IO thread for every subresource, so the list is an immutable set
+// the IO thread for every subresource, so the list is an immutable set
 // shared by concurrent readers.
 #pragma once
 

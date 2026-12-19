@@ -40,7 +40,7 @@ NOTIFIER = '''  main_parts->AddParts(
           std::move(threads_ready_closure)));'''
 MAC = "chrome/browser/chrome_browser_main_mac.mm"
 # The Objective-C classes that the host links against: data, after every function.
-CLASSES = ["LanApplication", "LanBrowser", "LanCEFRuntime", "LanDownloadInfo", "LanSSLStatus"]
+CLASSES = ["LanApplication", "LanBrowser", "LanEngineRuntime", "LanDownloadInfo", "LanSSLStatus"]
 OBJC = "".join(f"_OBJC_CLASS_$_{c}\n_OBJC_METACLASS_$_{c}\n" for c in CLASSES)
 HOOKS = [
     ("chrome/browser/chrome_browser_main.cc", NOTIFIER, NOTIFIER + '''

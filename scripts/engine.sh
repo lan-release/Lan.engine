@@ -140,7 +140,7 @@ verify() {
   local symbols class
   symbols="$(nm -gjU "$bin")"
   local exports=(_ChromeAppModeStart_v8 _ChromeMain _ChromeWebAppShortcutCopierMain _LanEngineMain)
-  for class in LanApplication LanBrowser LanCEFRuntime LanDownloadInfo LanSSLStatus; do
+  for class in LanApplication LanBrowser LanEngineRuntime LanDownloadInfo LanSSLStatus; do
     exports+=("_OBJC_CLASS_\$_$class" "_OBJC_METACLASS_\$_$class")
   done
   diff -u <(printf '%s\n' "${exports[@]}" | LC_ALL=C sort) <(LC_ALL=C sort <<< "$symbols") ||

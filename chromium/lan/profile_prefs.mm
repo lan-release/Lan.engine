@@ -1,5 +1,4 @@
-// profile_prefs.h says what this is. Each setting says why Lan sets it where the CEF bridge did
-// (Sources/LanCEF/LanCEF.mm, ApplyProfilePreferences and the secure DNS observers).
+// See profile_prefs.h for when Lan applies the preferences and observes secure DNS changes.
 
 #include "lan/profile_prefs.h"
 

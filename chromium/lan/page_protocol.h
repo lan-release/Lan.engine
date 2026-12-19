@@ -36,7 +36,7 @@ using ProtocolReply = void (^)(NSString* result, NSString* error);
 // An event: its method and its params JSON.
 using ProtocolEvent = void (^)(NSString* method, NSString* params);
 
-// The page's media session changed: its state as LanCEF.h's LanMediaSessionState (0 inactive, 1 active,
+// The page's media session changed: its state as LanEngine.h's LanMediaSessionState (0 inactive, 1 active,
 // 2 ducking, 3 suspended) and whether Chrome's global media controls offer it (MediaSessionImpl::IsControllable).
 using MediaSessionChanged = void (^)(NSInteger state, bool controllable);
 

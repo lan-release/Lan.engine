@@ -1,4 +1,6 @@
-#import "LanCEF.h"
+#import "LanEngine.h"
+#import <objc/runtime.h>
+#import <sqlite3.h>
 
 static NSString *const HistoryMethod = @"Lan.getHistory";
 
@@ -7,10 +9,30 @@ static NSString *JSON(id value) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
+// preview.sh owns this disposable profile. Never read the history of an installed browser.
+static NSString *HistoryFixture(void) {
+    NSString *profile = NSProcessInfo.processInfo.environment[@"LAN_PREVIEW_PROFILE"];
+    NSString *path = [profile stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    sqlite3 *db = NULL;
+    int status = sqlite3_open(path.fileSystemRepresentation, &db);
+    if (status == SQLITE_OK) {
+        status = sqlite3_exec(db,
+            "CREATE TABLE visits(url, title, visits, typed, last);"
+            "INSERT INTO visits VALUES ('https://lan-smoke.test/import', 'LanSmokeImport', 7, 2, 13380000000000000),"
+            "('file:///skipped', 'LanSmokeImport', 1, 0, 13380000000000000);"
+            // Cross the importer's 500-row yield boundary.
+            "WITH RECURSIVE batch(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<500) "
+            "INSERT INTO visits SELECT 'https://lan-smoke.test/batch/'||n, 'Batch', 1, 0, 13380000000000000 FROM batch;",
+            NULL, NULL, NULL);
+    }
+    sqlite3_close(db);
+    return status == SQLITE_OK ? path : nil;
+}
+
 @interface Preview : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(nonatomic) BOOL smoke, complete;
 @property(nonatomic, strong) NSWindow *window;
-@property(nonatomic, strong) LanBrowser *browser;
+@property(nonatomic, strong) LanBrowser *browser, *duplicate, *privateCopy;
 @property(nonatomic, strong) NSURL *page;
 @property(nonatomic, copy) NSString *screenshot;
 @end
@@ -19,11 +41,11 @@ static NSString *JSON(id value) {
 
 - (void)fail:(NSString *)message {
     fprintf(stderr, "Preview failed: %s\n", message.UTF8String);
-    [LanCEFRuntime closeAllBrowsersAndQuit];
+    [LanEngineRuntime closeAllBrowsersAndQuit];
 }
 
-- (void)send:(NSString *)method params:(NSDictionary *)params then:(void (^)(NSDictionary *))then {
-    [self.browser sendDevToolsMethod:method params:JSON(params) completion:^(NSString *result, NSString *error) {
+- (void)send:(NSString *)method on:(LanBrowser *)browser params:(NSDictionary *)params then:(void (^)(NSDictionary *))then {
+    [browser sendDevToolsMethod:method params:JSON(params) completion:^(NSString *result, NSString *error) {
         NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
         id object = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         if (error || ![object isKindOfClass:NSDictionary.class]) {
@@ -34,8 +56,106 @@ static NSString *JSON(id value) {
     }];
 }
 
+- (void)whenLoaded:(LanBrowser *)browser at:(NSString *)url then:(void (^)(void))then {
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        if (browser.hasCommittedLoad && !browser.isLoading && [browser.currentURL isEqual:url]) {
+            [timer invalidate];
+            then();
+        }
+    }];
+}
+
+- (void)finish {
+    self.complete = YES;
+    printf("Chromium %s · %s · JavaScript, Canvas and %s passed\n%s\n",
+           LanEngineRuntime.chromiumVersion.UTF8String, [NSBundle bundleForClass:LanBrowser.class].bundleIdentifier.UTF8String,
+           HistoryMethod.UTF8String, self.screenshot.fileSystemRepresentation);
+    if (self.smoke) puts("Tab duplication, history import and password prompt API passed");
+    fflush(stdout);
+    if (self.smoke) [LanEngineRuntime closeAllBrowsersAndQuit];
+}
+
+- (void)verifyRetry:(NSString *)path query:(NSString *)query {
+    [LanEngineRuntime importHistoryFrom:path query:query profilePath:nil completion:^(NSInteger added) {
+        if (added != 0) { [self fail:@"re-importing the same history added visits"]; return; }
+        NSString *absent = [path stringByAppendingString:@".missing"];
+        [LanEngineRuntime importHistoryFrom:absent query:query profilePath:nil completion:^(NSInteger result) {
+            if (result != -1 || [NSFileManager.defaultManager fileExistsAtPath:absent]) {
+                [self fail:@"missing history should fail without creating a database"]; return;
+            }
+            [self finish];
+        }];
+    }];
+}
+
+- (void)verifyImport {
+    NSString *path = HistoryFixture();
+    if (!path) { [self fail:@"could not create synthetic history"]; return; }
+    NSString *query = @"SELECT url, title, visits, typed, last FROM visits";
+    [LanEngineRuntime importHistoryFrom:path query:query profilePath:nil completion:^(NSInteger added) {
+        if (added != 501) { [self fail:@"expected all 501 HTTPS rows and no local file"]; return; }
+        [LanEngineRuntime searchHistory:@"LanSmokeImport" profilePath:nil maxCount:5 completion:^(NSArray *rows) {
+            NSDictionary *row = rows.firstObject;
+            if (rows.count != 1 || ![row[@"url"] isEqual:@"https://lan-smoke.test/import"] ||
+                ![row[@"visitCount"] isEqual:@7] || ![row[@"typedCount"] isEqual:@2]) {
+                [self fail:@"imported history did not match the synthetic visit"]; return;
+            }
+            [self verifyRetry:path query:query];
+        }];
+    }];
+}
+
+- (void)verifyPrivateCopy {
+    // A different browser context must load only the requested address.
+    NSString *url = self.browser.currentURL;
+    self.privateCopy = [[LanBrowser alloc] initWithFrame:self.browser.containerView.bounds url:url
+        delegate:nil incognito:YES profilePath:nil duplicating:self.browser];
+    [self.browser.containerView addSubview:self.privateCopy.containerView];
+    [self whenLoaded:self.privateCopy at:url then:^{
+        NSString *check = @"history.length === 1 && sessionStorage.getItem('marker') === null";
+        [self send:@"Runtime.evaluate" on:self.privateCopy params:@{@"expression":check} then:^(NSDictionary *result) {
+            if (![result[@"result"][@"value"] isEqual:@YES]) {
+                [self fail:@"private tab inherited the source tab's history or session storage"]; return;
+            }
+            [self verifyImport];
+        }];
+    }];
+}
+
+- (void)verifyDuplicateState {
+    NSString *check = @"history.length === 2 && sessionStorage.getItem('marker') === 'source' && "
+        "(sessionStorage.setItem('marker','copy'), sessionStorage.getItem('marker') === 'copy')";
+    [self send:@"Runtime.evaluate" on:self.duplicate params:@{@"expression":check} then:^(NSDictionary *copy) {
+        if (![copy[@"result"][@"value"] isEqual:@YES]) {
+            [self fail:@"duplicate did not inherit page history and session storage"]; return;
+        }
+        [self send:@"Runtime.evaluate" on:self.browser params:@{@"expression":@"sessionStorage.getItem('marker')"}
+             then:^(NSDictionary *original) {
+            if (![original[@"result"][@"value"] isEqual:@"source"]) {
+                [self fail:@"writing to the duplicate changed the source"]; return;
+            }
+            [self verifyPrivateCopy];
+        }];
+    }];
+}
+
+- (void)verifyDuplicate {
+    NSString *url = [self.page.absoluteString stringByAppendingString:@"#copy"];
+    NSString *seed = @"sessionStorage.setItem('marker','source'); history.pushState(null,'','#copy'); location.href";
+    [self send:@"Runtime.evaluate" on:self.browser params:@{@"expression":seed} then:^(NSDictionary *result) {
+        if (![result[@"result"][@"value"] isEqual:url]) { [self fail:@"could not seed the source tab"]; return; }
+        // Let the browser commit the fragment before the engine checks the source's current URL.
+        [self whenLoaded:self.browser at:url then:^{
+            self.duplicate = [[LanBrowser alloc] initWithFrame:self.browser.containerView.bounds url:url
+                delegate:nil incognito:NO profilePath:nil duplicating:self.browser];
+            [self.browser.containerView addSubview:self.duplicate.containerView];
+            [self whenLoaded:self.duplicate at:url then:^{ [self verifyDuplicateState]; }];
+        }];
+    }];
+}
+
 - (void)capture {
-    [self send:@"Page.captureScreenshot" params:@{@"format": @"png"} then:^(NSDictionary *result) {
+    [self send:@"Page.captureScreenshot" on:self.browser params:@{@"format": @"png"} then:^(NSDictionary *result) {
         id payload = result[@"data"];
         NSData *png = [payload isKindOfClass:NSString.class] ?
             [[NSData alloc] initWithBase64EncodedString:payload options:0] : nil;
@@ -43,12 +163,8 @@ static NSString *JSON(id value) {
         if (image.pixelsWide < 300 || image.pixelsHigh < 200 || ![png writeToFile:self.screenshot atomically:YES]) {
             [self fail:@"could not save the rendered page"]; return;
         }
-        self.complete = YES;
-        printf("Chromium %s · %s · JavaScript, Canvas and %s passed\n%s\n",
-               LanCEFRuntime.chromiumVersion.UTF8String, [NSBundle bundleForClass:LanBrowser.class].bundleIdentifier.UTF8String,
-               HistoryMethod.UTF8String, self.screenshot.fileSystemRepresentation);
-        fflush(stdout);
-        if (self.smoke) [LanCEFRuntime closeAllBrowsersAndQuit];
+        if (self.smoke) [self verifyDuplicate];
+        else [self finish];
     }];
 }
 
@@ -59,14 +175,19 @@ static NSString *JSON(id value) {
         [self fail:[NSString stringWithFormat:@"unexpected native classes %@ and %@", applicationClass, browserClass]];
         return;
     }
-    [self send:HistoryMethod params:@{} then:^(NSDictionary *history) {
+    if (self.smoke && (![LanBrowser instancesRespondToSelector:@selector(initWithFrame:url:delegate:incognito:profilePath:duplicating:)] ||
+        ![LanEngineRuntime respondsToSelector:@selector(importHistoryFrom:query:profilePath:completion:)] ||
+        !protocol_getMethodDescription(@protocol(LanBrowserDelegate), @selector(browser:asksPasswordSave:completion:), NO, YES).name)) {
+        [self fail:@"missing tab duplication, history import or optional password prompt API"]; return;
+    }
+    [self send:HistoryMethod on:self.browser params:@{} then:^(NSDictionary *history) {
         id encoded = history[@"history"];
         NSData *entries = [encoded isKindOfClass:NSString.class] ?
             [[NSData alloc] initWithBase64EncodedString:encoded options:0] : nil;
         if (![history[@"url"] isEqual:self.page.absoluteString] || ![history[@"index"] isEqual:@0] || !entries.length) {
             [self fail:@"the engine did not return the local page in its history"]; return;
         }
-        NSDictionary *runtime = @{@"version": LanCEFRuntime.chromiumVersion,
+        NSDictionary *runtime = @{@"version": LanEngineRuntime.chromiumVersion,
             @"framework": [NSBundle bundleForClass:LanBrowser.class].bundleIdentifier,
             @"applicationClass": applicationClass, @"browserClass": browserClass,
             @"method": HistoryMethod, @"entry": self.page.lastPathComponent};
@@ -79,7 +200,7 @@ static NSString *JSON(id value) {
              "const rows = ctx.getImageData(c.width / 2, 0, 1, c.height).data;"
              "const ink = rows.filter((v, i) => i %% 4 === 1 && v > 100).length;"
              "return { pixel: bg, ink }; })()", JSON(runtime)];
-        [self send:@"Runtime.evaluate" params:@{@"expression": expression, @"returnByValue": @YES, @"awaitPromise": @YES}
+        [self send:@"Runtime.evaluate" on:self.browser params:@{@"expression": expression, @"returnByValue": @YES, @"awaitPromise": @YES}
              then:^(NSDictionary *result) {
             NSDictionary *proof = result[@"result"][@"value"];
             if (![proof isKindOfClass:NSDictionary.class] || ![proof[@"pixel"] isEqual:@[@16,@36,@53,@255]]
@@ -111,16 +232,11 @@ static NSString *JSON(id value) {
         [self.window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
     }
-    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
-        if (self.browser.hasCommittedLoad && !self.browser.isLoading && [self.browser.currentURL isEqual:self.page.absoluteString]) {
-            [timer invalidate];
-            [self verifyPage];
-        }
-    }];
+    [self whenLoaded:self.browser at:self.page.absoluteString then:^{ [self verifyPage]; }];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
-    [LanCEFRuntime closeAllBrowsersAndQuit];
+    [LanEngineRuntime closeAllBrowsersAndQuit];
 }
 
 @end
@@ -141,17 +257,17 @@ int main(void) {
         appMenu.submenu = [NSMenu new];
         [appMenu.submenu addItemWithTitle:@"Quit Lan.engine" action:@selector(terminate:) keyEquivalent:@"q"];
         app.mainMenu = menu;
-        if (![LanCEFRuntime initializeWithCachePath:profile userAgentProduct:@""
+        if (![LanEngineRuntime initializeWithCachePath:profile userAgentProduct:@""
             logPath:[profile stringByAppendingPathComponent:@"chromium.log"] locale:nil useChromeStyle:NO useMockKeychain:YES]) return 1;
-        if (@available(macOS 27, *)) [LanCEFRuntime setEnabledFeatures:@[@"MacOcclusionForceShutoff"]];
-        [LanCEFRuntime whenReady:^{
+        if (@available(macOS 27, *)) [LanEngineRuntime setEnabledFeatures:@[@"MacOcclusionForceShutoff"]];
+        [LanEngineRuntime whenReady:^{
             dispatch_async(dispatch_get_main_queue(), ^{ [preview open]; });
         }];
         [NSTimer scheduledTimerWithTimeInterval:40 repeats:NO block:^(NSTimer *timer) {
             if (!preview.complete) [preview fail:@"timed out waiting for the page and its engine replies"];
         }];
-        [LanCEFRuntime runMessageLoop];
-        [LanCEFRuntime shutdown];
+        [LanEngineRuntime runMessageLoop];
+        [LanEngineRuntime shutdown];
         return preview.complete ? 0 : 1;
     }
 }

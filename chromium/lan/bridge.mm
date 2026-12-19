@@ -1,4 +1,4 @@
-// The Objective-C interface in lan/LanCEF.h is implemented inside Lan Framework.
+// The Objective-C interface in lan/LanEngine.h is implemented inside Lan Framework.
 // The Swift client links these classes when it embeds a Chromium page in its own window.
 //
 // Shape: one hidden Chrome Browser per profile holds that profile's pages as tabs, behind a blank first tab
@@ -8,12 +8,12 @@
 //
 // What isn't done yet does nothing and returns an empty answer. Each such method says "Not yet".
 
-// LanCEF.h's properties are synthesized as the CEF bridge has them; Chrome's own code spells it out.
+// LanEngine.h's properties are synthesized as the CEF bridge has them; Chrome's own code spells it out.
 #pragma clang diagnostic ignored "-Wobjc-missing-property-synthesis"
 
 #define LAN_APPLICATION_SUPERCLASS BrowserCrApplication
 #import "chrome/browser/chrome_browser_application_mac.h"
-#import "lan/LanCEF.h"
+#import "lan/LanEngine.h"
 
 #include "lan/bridge.h"
 #include "lan/LanContentBlocker.h"
@@ -22,6 +22,7 @@
 #include "lan/history.h"
 #include "lan/managed_extensions.h"
 #include "lan/page_protocol.h"
+#include "lan/password_prompt.h"
 #include "lan/permission_prompt.h"
 #include "lan/profile_prefs.h"
 #include "lan/quit_state.h"
@@ -70,6 +71,7 @@
 #include "chrome/browser/devtools/devtools_toggle_action.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/lan_engine_hooks.h"
+#include "chrome/browser/lan_password_prompt_hook.h"
 #include "chrome/browser/lan_permission_hook.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
@@ -284,7 +286,7 @@ NSMutableArray<void (^)(void)>* g_ready_blocks = nil;
 // start-up to Lan's quit.
 ScopedKeepAlive* g_keep_alive = nullptr;
 
-// The app's handlers (LanCEF.h says what each is for).
+// The app's handlers (LanEngine.h says what each is for).
 LanBrowser* _Nullable (^g_extension_tab_handler)(NSString*, NSString* _Nullable, BOOL, LanBrowser* _Nullable) = nil;
 void (^g_stray_page_handler)(NSString*, NSString* _Nullable) = nil;
 void (^g_process_event_handler)(NSString*, NSString*, NSString* _Nullable) = nil;
@@ -379,8 +381,7 @@ void Later(base::OnceClosure task) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, std::move(task));
 }
 
-// The CEF bridge's Picture in Picture script (Sources/LanCEF/LanCEF.mm says what it picks). Its `send` reported
-// to the CEF bridge; Chrome reports the same through the page observer, so it gets a no-op.
+// The page observer reports Picture in Picture changes, so the script's send callback is a no-op.
 NSString* PictureInPictureScript(BOOL automatic, int x, int y) {
     return [NSString stringWithFormat:
         @"(function(send){var auto=%d,x=%d,y=%d;try{"
@@ -841,7 +842,7 @@ const char kDevToolsPanelScript[] =
     "r.getAction('elements.toggle-element-search').addEventListener('Toggled',function(e){"
     "if(!e.data)console.log('__lan_devtools_keys');});});}})();";
 
-// The frontend docked in Lan's card, as on CEF (Sources/LanCEF/LanCEF.mm, kLanDevToolsHooks): Chrome's DevTools window
+// The frontend is docked in Lan's card. Chrome's DevTools window
 // is never shown and stays undocked (patches/lan-devtools.patch), while the frontend loads with can_dock=true, so
 // it draws the page's place, its splitter, its close button and its dock menu. Its embedder calls for docking come
 // back here as console messages instead of going to Chrome: setIsDocked (acknowledged at once; Lan lays the window
@@ -1253,6 +1254,25 @@ std::unique_ptr<permissions::PermissionPrompt> MakeLanPrompt(content::WebContent
         if ([page.delegate respondsToSelector:@selector(browserWithdrewPermissionRequest:)]) {
           [page.delegate browserWithdrewPermissionRequest:page];
         }
+      });
+}
+
+// Let Chromium handle other bubbles and pages whose host doesn't offer a save sheet.
+bool AskPasswordSave(content::WebContents* contents, bool user_action) {
+  LanBrowser* browser = BrowserFor(contents);
+  if (![browser.delegate respondsToSelector:@selector(browser:asksPasswordSave:completion:)]) {
+    return false;
+  }
+  return lan::TakePasswordPrompt(
+      contents, user_action,
+      ^lan::PasswordPromptWithdraw(content::WebContents* page, NSDictionary<NSString*, id>* prompt,
+                                   void (^answer)(NSInteger)) {
+        LanBrowser* current = BrowserFor(page);
+        id<LanBrowserDelegate> delegate = current.delegate;
+        if (current != browser || ![delegate respondsToSelector:@selector(browser:asksPasswordSave:completion:)]) {
+          return nil;
+        }
+        return [delegate browser:current asksPasswordSave:prompt completion:answer];
       });
 }
 
@@ -2194,6 +2214,8 @@ void RunReadyBlocks() {
   g_key_event = &KeyEvent;
   g_download_path = &DownloadPath;
   g_permission_prompt = &MakeLanPrompt;
+  g_password_prompt = &AskPasswordSave;
+  g_password_prompt_close = &lan::ClosePasswordPrompt;
   g_page_fullscreen = &PageFullscreen;
   g_page_is_fullscreen = &PageIsFullscreen;
   g_target_url = &TargetURL;
@@ -2380,6 +2402,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   BOOL _pendingFocus;
   // The saved back and forward list the page opens with (GitHub #273), until it has gone in.
   NSDictionary<NSString*, id>* _pendingHistory;
+  __weak LanBrowser* _duplicateSource;
   // An extension's side panel page (initWithFrame:extensionSidePanelURL:…).
   BOOL _sidePanel;
   // A spare page's contents, made ahead and kept out of the tab strip (so out of extensions' sight) until a tab
@@ -2444,6 +2467,17 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 - (instancetype)initSpareWithFrame:(NSRect)frame profilePath:(NSString*)profilePath {
   _isSpare = YES;
   return [self initWithFrame:frame url:@"" delegate:nil incognito:NO profilePath:profilePath history:nil];
+}
+
+- (instancetype)initWithFrame:(NSRect)frame
+                          url:(NSString*)url
+                     delegate:(id<LanBrowserDelegate>)delegate
+                    incognito:(BOOL)incognito
+                  profilePath:(NSString*)profilePath
+                  duplicating:(LanBrowser*)source {
+  // An already loaded profile creates the new contents inside the designated initializer.
+  _duplicateSource = source;
+  return [self initWithFrame:frame url:url delegate:delegate incognito:incognito profilePath:profilePath history:nil];
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -2525,6 +2559,16 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     return;
   }
   std::unique_ptr<content::WebContents> made = content::WebContents::Create(params);
+  LanBrowser* source = _duplicateSource;
+  _duplicateSource = nil;
+  // Only copy a live page in the same profile (including its private browsing context).
+  // During profile startup the original tab can close or navigate. In that case load the requested URL.
+  if (source && source->_contents && source->_contents->GetBrowserContext() == profile &&
+      source->_contents->GetLastCommittedURL() == GURL(UTF8(_pendingURL))) {
+    // CopyStateFrom clones both navigation entries and the session storage namespaces.
+    made->GetController().CopyStateFrom(&source->_contents->GetController(), /*needs_reload=*/true);
+    _pendingURL = nil;
+  }
   [self applyCanvasBaseTo:made.get()];
   if (_sidePanel) {
     extensions::SetViewType(made.get(), extensions::mojom::ViewType::kExtensionSidePanel);
@@ -2544,6 +2588,10 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   host->browser()->GetTabStripModel()->AppendWebContents(std::move(made), /*foreground=*/false);
   g_adding_own_page = false;
   [self contentsCreated:contents];
+  if (!_pendingURL && contents->GetController().NeedsReload()) {
+    contents->GetController().LoadIfNecessary();
+    return;
+  }
   if (_pendingHistory) {
     NSDictionary* history = _pendingHistory;
     _pendingHistory = nil;
@@ -3138,7 +3186,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   if (!g_bundled_network_rules_expected.load() || !lan_blocker::Enabled().load()) {
     return NO;
   }
-  [LanCEFRuntime synchronizeBundledNetworkFilter];
+  [LanEngineRuntime synchronizeBundledNetworkFilter];
   constexpr char id[] = "nddccjlgchhhajchaphmkffkclfmcemb";
   Profile* profile = Profile::FromBrowserContext(_contents->GetBrowserContext())->GetOriginalProfile();
   auto* registry = extensions::ExtensionRegistry::Get(profile);
@@ -4277,9 +4325,9 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 
 }  // namespace
 
-#pragma mark - LanCEFRuntime
+#pragma mark - LanEngineRuntime
 
-@implementation LanCEFRuntime
+@implementation LanEngineRuntime
 
 + (BOOL)initializeWithCachePath:(NSString*)cachePath
                userAgentProduct:(NSString*)product
@@ -4810,6 +4858,32 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   lan::SearchHistory(profile, text, maxCount, completion);
 }
++ (void)importHistoryFrom:(NSString*)database
+                    query:(NSString*)query
+              profilePath:(NSString*)profilePath
+               completion:(void (^)(NSInteger))completion {
+  lan::HistoryImportDone done = [completion copy];
+  // A transient failure leaves the app's import file queued for its next launch.
+  if (!g_ready || g_quit.IsClosing() || !g_browser_process || !g_browser_process->profile_manager()) {
+    done(-2);
+    return;
+  }
+  base::FilePath dir = ProfileDir(profilePath);
+  ProfileManager* profiles = g_browser_process->profile_manager();
+  if (Profile* profile = profiles->GetProfileByPath(dir)) {
+    lan::ImportHistory(profile, database, query, done);
+    return;
+  }
+  LoadingProfiles().insert(dir);
+  profiles->CreateProfileAsync(dir, base::BindOnce(^(Profile* loaded) {
+                                 LoadingProfiles().erase(dir);
+                                 if (!loaded || g_quit.IsClosing()) {
+                                   done(g_quit.IsClosing() ? -2 : -1);
+                                   return;
+                                 }
+                                 lan::ImportHistory(loaded, database, query, done);
+                               }));
+}
 + (BOOL)deleteHistoryURL:(NSString*)url profilePath:(NSString*)profilePath {
   Profile* profile = (!g_ready || g_quit.IsClosing())
                          ? nullptr
@@ -5187,13 +5261,13 @@ void DropFirstResponderAfterResigningException() {
       break;
   }
   if (g_quit.AnswerDelegate(reply)) {
-    [LanCEFRuntime closeAllBrowsersAndQuit];
+    [LanEngineRuntime closeAllBrowsersAndQuit];
   }
 }
 
 - (void)replyToApplicationShouldTerminate:(BOOL)shouldTerminate {
   if (g_quit.ReplyToDeferredRequest(shouldTerminate)) {
-    [LanCEFRuntime closeAllBrowsersAndQuit];
+    [LanEngineRuntime closeAllBrowsersAndQuit];
   }
 }
 
