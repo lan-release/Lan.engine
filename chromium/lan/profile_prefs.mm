@@ -112,9 +112,8 @@ void ApplyHttpsFirst(PrefService* prefs) {
 void ApplySettings(Profile* profile) {
   PrefService* prefs = profile->GetPrefs();
   ApplyWebsiteAppearance(profile);
-  // No local address offered to WebRTC at all, so nothing is announced over mDNS and macOS never asks for
-  // Local Network access for a page's peer connection.
-  prefs->SetString("webrtc.ip_handling_policy", "default_public_interface_only");
+  // Calls without STUN or TURN need a local candidate. Let Chrome mask it with mDNS.
+  prefs->ClearPref("webrtc.ip_handling_policy");
   // Lan shows downloads in its own sidebar.
   prefs->SetBoolean("download_bubble.partial_view_enabled", false);
   // Every download asks where to go, and Lan's app answers (its save panel or its Downloads folder;
@@ -172,7 +171,12 @@ class Profiles : public ProfileManagerObserver, public ProfileObserver {
     for (Profile* profile : manager_->GetLoadedProfiles()) {
       Added(profile, /*notify=*/false);
     }
-    local_state_.Init(g_browser_process->local_state());
+    // The embedded browser must not keep Lan running after its last window closes.
+    PrefService* local_state = g_browser_process->local_state();
+    if (local_state && local_state->FindPreference(prefs::kBackgroundModeEnabled)) {
+      local_state->SetBoolean(prefs::kBackgroundModeEnabled, false);
+    }
+    local_state_.Init(local_state);
     for (const char* name : {"dns_over_https.mode", "dns_over_https.templates"}) {
       local_state_.Add(name, base::BindRepeating(&NotifySecureDNS));
     }

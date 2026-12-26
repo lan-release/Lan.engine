@@ -8,6 +8,10 @@ The following Chromium source files are covered by the MIT License reproduced be
 
 Copyright 2026 Lan.
 
+  third_party/blink/public/web/web_scoped_run_while_frozen.h
+
+Copyright 2026 The Cra Authors
+
 MIT License
 
 Copyright (c) 2026 Victor Kildahl
@@ -36,6 +40,7 @@ The following Blink source files carry the original BSD-style notice below.
   third_party/blink/renderer/core/canvas_interventions/lan_fingerprinting.cc
 
 Copyright 2026 The Lan Authors
+Copyright 2026 The Cra Authors
 Use of this source code is governed by a BSD-style license that can be
 found in the LICENSE file.
 

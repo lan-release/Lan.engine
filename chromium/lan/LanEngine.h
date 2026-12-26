@@ -4,7 +4,7 @@
 
 // The classes are exported from Chrome's framework, which hides everything else.
 #define LAN_EXPORT __attribute__((visibility("default")))
-// The framework uses BrowserCrApplication. The app only needs its public NSApplication interface.
+// Chrome's framework needs NSApp to be its BrowserCrApplication.
 #ifndef LAN_APPLICATION_SUPERCLASS
 #define LAN_APPLICATION_SUPERCLASS NSApplication
 #endif
@@ -14,7 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 @class LanBrowser;
 
 /// Chrome's notice for a page's full screen or locks (its ExclusiveAccessBubbleType, which Chrome hangs on a window
-/// Lan's pages never show): Lan shows it over the page.
+/// Lan's pages never show): Lan shows it over the page (docs/web-features.md).
 typedef NS_ENUM(NSInteger, LanExclusiveAccessNotice) {
     LanExclusiveAccessNoticeNone = 0,
     LanExclusiveAccessNoticeFullscreen = 1,             // a page's full screen: press Esc to leave
@@ -36,6 +36,9 @@ typedef NS_ENUM(NSInteger, LanDownloadState) {
     LanDownloadStateComplete = 1,
     LanDownloadStateCancelled = 2,
     LanDownloadStateInterrupted = 3,
+    /// Chrome dropped it from its own list (an extension's chrome.downloads.erase, chrome://downloads' Remove), after
+    /// its last update: Lan's rows go too (GitHub #1382).
+    LanDownloadStateRemoved = 4,
 };
 
 /// What a download's menu asks of it (GitHub #272).
@@ -84,6 +87,9 @@ LAN_EXPORT @interface LanDownloadInfo : NSObject
 @property (nonatomic) LanDownloadState state;
 /// In progress but paused (Chromium's IsPaused); `state` stays in progress.
 @property (nonatomic) BOOL paused;
+/// The page's menu asked a place for it (Save Image As…, Save Link As…, an extension's saveAs: true): Chromium's
+/// TARGET_DISPOSITION_PROMPT. It asks where to save whatever the profile's Download location says (#2321).
+@property (nonatomic) BOOL saveAs;
 @end
 
 /// The connection of the page on screen (Chromium's SSL status of the visible navigation entry).
@@ -115,11 +121,10 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// window.open / target=_blank: return a popup host (a LanBrowser created with
 /// a nil URL) so the popup keeps its opener relationship, or nil to block it.
 - (nullable LanBrowser *)browser:(LanBrowser *)browser popupHostForURL:(NSString *)url inBackground:(BOOL)background;
-/// Return a view to host DevTools in (Lan docks it inside the content card);
-/// nil leaves the DevTools window to Chromium.
+/// The area DevTools dock in (Lan docks them inside the content card), asked before Chrome makes them.
 - (nullable NSView *)devToolsHostViewForBrowser:(LanBrowser *)browser;
-/// DevTools was created for docking (a host view was returned): `view.window`
-/// is the window to attach as a child window.
+/// DevTools were made: `view.window` is the borderless window that holds their frontend, to be docked in the
+/// page's card.
 - (void)browser:(LanBrowser *)browser didCreateDevToolsView:(NSView *)view;
 /// The DevTools browser closed (either mode).
 - (void)browserDidCloseDevTools:(LanBrowser *)browser;
@@ -137,8 +142,9 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 - (BOOL)browser:(LanBrowser *)browser handleUnhandledKeyEvent:(NSEvent *)event;
 - (void)browser:(LanBrowser *)browser didUpdateDownload:(LanDownloadInfo *)download;
 /// Ask the user. `kinds` is a bitmask: 1 = camera, 2 = microphone,
-/// 4 = location, 8 = notifications, 16 = an unknown type. Other types start at
-/// 1 << 5. See permission_prompt.mm and LanCore's PermissionPrompt.
+/// 4 = location, 8 = notifications, 16 = a type LanEngine has no bit for, and from
+/// 1 << 5 Chrome's other types (KindOf in chromium/lan/permission_prompt.mm, worded by LanCore's
+/// PermissionPrompt).
 - (void)browser:(LanBrowser *)browser requestsPermissionForOrigin:(NSString *)origin kinds:(NSUInteger)kinds completion:(void (^)(BOOL allowed))completion;
 - (void)browserDidReceiveFocus:(LanBrowser *)browser;
 - (void)browserDidClose:(LanBrowser *)browser;
@@ -165,6 +171,13 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// The page's context menu on an image: Capture Image… at `point` (page points from the top
 /// left). Without it the menu has no such item.
 - (void)browser:(LanBrowser *)browser requestsCaptureOfImageAt:(NSPoint)point;
+/// The page's context menu: "Translate to <language>" (GitHub #1201). The app translates the page as Arc's
+/// translate popover does (on the Mac from macOS 15); without it Chromium translates. Engine only.
+- (void)browserRequestsPageTranslation:(LanBrowser *)browser;
+/// The page's context menu on selected text: "Translate “…”", shown on the Mac via Apple's on-device
+/// `TranslationSession` in Lan's own popover (macOS 15+, #2131). `rect` is the selection's bounds in
+/// page points from the top left (zero when unknown). Without it the menu has no such item.
+- (void)browser:(LanBrowser *)browser requestsTranslationOfText:(NSString *)text atRect:(NSRect)rect;
 /// A video of this page entered or left Chromium's Picture in Picture window
 /// (whether the page, the user or Lan asked for it).
 - (void)browser:(LanBrowser *)browser didChangePictureInPicture:(BOOL)active;
@@ -194,8 +207,18 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// Chromium dropped the page's permission request before Lan answered it (the page navigated or
 /// closed, or a newer request replaced it): its sheet should go, and its completion does nothing.
 - (void)browserWithdrewPermissionRequest:(LanBrowser *)browser;
-/// Engines with native password prompts can ask Lan to show its sheet. Return a cancellation
-/// block, or nil to leave the prompt to Chromium. Answers use PasswordSavePrompt.Answer.
+/// Chromium's extension install prompt for this page, about to show (#998): the prompt as LanCore's
+/// ExtensionInstallAsk reads it (keys in ExtensionInstallAsk.Key), the extension's icon, and how long Chromium keeps
+/// its Add button off. Return a block that takes Lan's sheet down, and call `completion` once, YES for Add Extension;
+/// return nil to leave the prompt to Chromium's dialog. Chromium calls the block when it takes the prompt away (the
+/// extension or its profile went), and `completion` then does nothing. Only the Chromium engine asks.
+- (void (^_Nullable)(void))browser:(LanBrowser *)browser asksExtensionInstall:(NSDictionary<NSString *, id> *)prompt
+    icon:(nullable NSImage *)icon acceptDelay:(NSTimeInterval)acceptDelay completion:(void (^)(BOOL accepted))completion;
+/// Chromium's "Save password?" for this page, about to show (#1513): the prompt as LanCore's PasswordSavePrompt reads it
+/// (keys in PasswordSavePrompt.Key). Return a block that takes Lan's sheet down, and call `completion` once with a
+/// PasswordSavePrompt.Answer raw value; return nil to leave the prompt to Chromium's bubble. Chromium calls the block
+/// when it takes the prompt away (the page navigated or closed, or another prompt came), and `completion` then does
+/// nothing. Only the Chromium engine asks.
 - (void (^_Nullable)(void))browser:(LanBrowser *)browser asksPasswordSave:(NSDictionary<NSString *, id> *)prompt
     completion:(void (^)(NSInteger answer))completion;
 /// A page made with a saved history (-initWithFrame:…history:): `count` entries went in, or
@@ -209,6 +232,10 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// sends it; the sidebar player follows it then instead of the audible state.
 - (void)browser:(LanBrowser *)browser didChangeMediaSessionState:(LanMediaSessionState)state controllable:(BOOL)controllable
     NS_SWIFT_NAME(browser(_:didChangeMediaSessionState:controllable:));
+/// The page's call changed (#1054): the microphone or camera state its media session gave
+/// (setMicrophoneActive, setCameraActive), or which call actions it handles (togglemicrophone,
+/// togglecamera, hangup). `Lan.mediaSession` says what they are now. Chrome's framework sends it.
+- (void)browserDidChangeMediaSessionCall:(LanBrowser *)browser;
 /// The page's sound started or stopped as it happened, before the 2 s that `isAudible` and
 /// `browser:didChangeAudible:` hold a quiet page audible.
 - (void)browser:(LanBrowser *)browser didChangeSoundPlaying:(BOOL)playing;
@@ -217,27 +244,35 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 - (void)browser:(LanBrowser *)browser didChangeInfoBars:(NSArray<NSDictionary<NSString *, id> *> *)infoBars;
 /// `hasCommittedLoad` changed: the main frame committed, or a new navigation started.
 - (void)browser:(LanBrowser *)browser didChangeCommittedLoad:(BOOL)committed;
+/// The main frame moved to `url` without a new document (pushState, replaceState, a link to #part). `replaced`: the
+/// page changed its own entry's address (replaceState); otherwise it is a page of its own in the tab's history.
+/// Only the Chromium engine reports it.
+- (void)browser:(LanBrowser *)browser didNavigateWithinPageToURL:(NSString *)url replaced:(BOOL)replaced;
 /// The page's main-frame load failed with a net error (ERR_ABORTED, a navigation cut off,
 /// is left out): `url` is the address that failed.
 - (void)browser:(LanBrowser *)browser didFailLoadingURL:(NSString *)url errorCode:(NSInteger)errorCode;
 /// An extension asked to bring this page's tab to the front (chrome.tabs.update with
-/// active: true; scripts/cef-patches/extension-tab-activate.patch; on the engine also
+/// active: true; chromium/patches/extension-tab-activate.patch; on the engine also
 /// chrome.windows.update with focused: true for its window's active tab,
 /// chromium/patches/extension-window-focus.patch, #503), or with byPage the page
 /// did (window.focus(), or clients.focus() from a notification click; page-activate.patch).
 - (void)browserRequestsActivation:(LanBrowser *)browser byPage:(BOOL)byPage;
 /// The page's translate state changed, as JSON (LanCore's PageTranslation; GitHub #310,
-/// scripts/cef-patches/translate-ui.patch). Chromium shows no translate bubble of its own for
+/// chromium/patches/translate-ui.patch). Chromium shows no translate bubble of its own for
 /// Lan's pages: Lan draws Arc's button, popover and toasts from this.
 - (void)browser:(LanBrowser *)browser didChangeTranslateState:(NSString *)state;
 /// The pop-ups Chromium's pop-up blocker holds back on the page changed: one was blocked, or the
-/// list was cleared by a navigation (scripts/cef-patches/blocked-popups.patch). `ids` and `urls`
+/// list was cleared by a navigation (chromium/patches/blocked-popups.patch). `ids` and `urls`
 /// pair up, oldest first; both are empty when nothing is blocked (LanCore's BlockedPopups).
 - (void)browser:(LanBrowser *)browser didChangeBlockedPopups:(NSArray<NSNumber *> *)ids urls:(NSArray<NSString *> *)urls;
 /// Arc's Peek: a link the user clicked (`shiftClick` NO: before it navigates the page or
 /// opens as a target=_blank tab) or Shift-clicked (YES, instead of a new window). Return
 /// YES to show it in a Peek; the page then stays where it is.
 - (BOOL)browser:(LanBrowser *)browser opensPeekForURL:(NSString *)url shiftClick:(BOOL)shiftClick newTab:(BOOL)newTab;
+/// A page that window.open made without noopener, and that its opener holds on to, asks for a new tab in front (the
+/// engine only; WebKit keeps every window.open a pop-up). YES keeps it a pop-up of its own (popupHostForURL) instead of
+/// asking opensPeekForURL, which would drop it for a Peek or a load in place (Dropbox's Print in a Little Window, #1335).
+- (BOOL)browser:(LanBrowser *)browser keepsOpenedPageForURL:(NSString *)url;
 /// Arc's "Open Little Arc when clicking on links with ⌥⌘ held": a link the user clicked asks for Chromium's
 /// split view or a background tab. `clickModifiers` (AppKit's flags) and `clickAge` (seconds, -1 when none)
 /// are the page's last click or Return, as for a download. Return YES to show it in a Little Window; the page
@@ -259,7 +294,7 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 
 LAN_EXPORT @interface LanBrowser : NSObject
 @property (nonatomic, weak, nullable) id<LanBrowserDelegate> delegate;
-/// Embedded (Alloy) hosting: a plain NSView that owns the Chromium view. Put
+/// Embedded hosting: a plain NSView that owns the Chromium view. Put
 /// it in your hierarchy and size it; Chromium follows.
 @property (nonatomic, readonly) NSView *containerView;
 /// Chrome-style hosting (see +[LanEngineRuntime setChromeHosting:]): the page
@@ -291,17 +326,22 @@ LAN_EXPORT @interface LanBrowser : NSObject
 @property (nonatomic, strong, nullable) id userInfo;
 /// Runs in the shared off-the-record profile (+[LanEngineRuntime endIncognitoSession]).
 @property (nonatomic, readonly) BOOL isIncognito;
-/// Windowless page used by Easels and tests. The legacy selector/flag names are part of the engine ABI.
+/// Windowless agent page. Shares a normal profile, never creates an AppKit window.
 @property (nonatomic, readonly) BOOL isAgent;
 - (instancetype)initAgentWithURL:(NSString *)url profilePath:(nullable NSString *)profilePath NS_SWIFT_NAME(init(agentURL:profilePath:));
-/// Last native HTML drag payload from DevTools interception (legacy engine ABI).
+/// An agent page the user took for themselves (⌘O on a hand-off, docs/mcp.md) is an ordinary page from now on: not
+/// muted (unless setAudioMuted: says so), no longer rendered for an agent off screen, its permission prompts and
+/// downloads the user's, its app links asked about as a tab's. isAgent is NO after it. Does nothing to other pages.
+- (void)handToUser;
+/// Last native HTML drag payload from DevTools interception. Cleared by each MCP drag.
 @property (nonatomic, copy, nullable) NSString *interceptedDragData;
 /// DevTools protocol events of this browser's own session (method, params JSON), on the main
-/// thread. Set while a caller needs protocol events; nil otherwise, so nothing is encoded.
+/// thread. Set while an MCP client works in the page; nil otherwise, so nothing is encoded.
 @property (nonatomic, copy, nullable) void (^devToolsEventHandler)(NSString *method, NSString *params);
-/// Native context-menu suppression flag retained for engine ABI compatibility.
+/// While set, a context menu the page asks for is cancelled instead of shown: an MCP client's
+/// right-click reaches the page (contextmenu event) without a native menu over the user's screen.
 @property (nonatomic) BOOL suppressesContextMenu;
-/// Legacy explicit download API for hidden pages; site-initiated downloads are blocked.
+/// Explicit download in an agent tab. Site-initiated downloads are blocked in agent tabs.
 - (BOOL)startAgentDownload:(NSString *)url path:(NSString *)path update:(void (^)(LanDownloadInfo *))update;
 - (void)cancelAgentDownload;
 @property (nonatomic, readonly) BOOL agentDownloadReady;
@@ -317,13 +357,14 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (instancetype)initWithFrame:(NSRect)frame url:(nullable NSString *)url delegate:(nullable id<LanBrowserDelegate>)delegate
                     incognito:(BOOL)incognito profilePath:(nullable NSString *)profilePath;
 /// An extension's side panel page (`url`). Chromium counts every page Lan hosts as a tab; this
-/// one is marked as a side panel (Lan.extensionSidePanel, scripts/cef-patches) before it loads,
+/// one is marked as a side panel (Lan.extensionSidePanel, chromium/lan/page_protocol.mm) before it loads,
 /// so that, as in Chrome, it has no tab: no `sender.tab` on its messages, `tabs.getCurrent()`
 /// gives undefined, and `runtime.getContexts()` lists it as SIDE_PANEL (GitHub #265).
 - (instancetype)initWithFrame:(NSRect)frame extensionSidePanelURL:(NSString *)url
                      delegate:(nullable id<LanBrowserDelegate>)delegate profilePath:(nullable NSString *)profilePath;
-/// Copy history and session storage from a live page at this URL in the same profile.
-/// If the page has closed, navigated or belongs to another browsing context, load only the URL.
+/// Duplicate a live page in the same Chromium profile, including its session storage (#1893). At another address than
+/// `source` is at, the page starts with a copy of the session storage only, no history: a Peek for a link that would
+/// have loaded in `source` (#2322).
 - (instancetype)initWithFrame:(NSRect)frame url:(NSString *)url delegate:(nullable id<LanBrowserDelegate>)delegate
                     incognito:(BOOL)incognito profilePath:(nullable NSString *)profilePath
                   duplicating:(LanBrowser *)source;
@@ -389,7 +430,7 @@ LAN_EXPORT @interface LanBrowser : NSObject
 - (void)setBoostTint:(nullable NSString *)tint;
 /// Mutes the page, also one Chromium hasn't made yet: it starts muted (#387).
 - (void)setAudioMuted:(BOOL)muted;
-/// Whether Chromium has the page muted (CefBrowserHost::IsAudioMuted), NO before it made it.
+/// Whether Chromium has the page muted (WebContents::IsAudioMuted), NO before it made it.
 - (BOOL)isAudioMuted;
 /// Pops the page's video out into Chromium's floating Picture in Picture
 /// window. Manual requests toggle (a second call brings the video back).
@@ -420,7 +461,8 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// (Chromium's media session isn't controllable): a sound under 5 s, such as a notification
 /// ding, or Web Audio alone. The sidebar player makes no card for it, as Arc (#411).
 @property (nonatomic, readonly) BOOL hasUncontrollableSound;
-/// The engine sends `browser:didChangeMediaSessionState:controllable:` (WebKit pages don't).
+/// The engine sends `browser:didChangeMediaSessionState:controllable:` (Chrome's framework does,
+/// WebKit pages don't).
 @property (nonatomic, readonly) BOOL reportsMediaSession;
 /// Play/pause the video in the Picture in Picture window.
 - (void)togglePictureInPicturePlayback;
@@ -460,6 +502,16 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// Chrome's external protocol dialog keeps it: that origin then opens the app without asking (GitHub #785). Only an
 /// origin Chrome may remember (appLinkOriginIsRememberable).
 - (void)allowAppLinkScheme:(NSString *)scheme fromOrigin:(NSString *)origin NS_SWIFT_NAME(allowAppLink(scheme:fromOrigin:));
+/// Install Page as App… (Discussion #470): reads what installing this page as an app of its own would make, on the
+/// main queue: name (the manifest's, else the page's title), startURL, scope, hasManifest (NO for a site installed from
+/// its title and icon, as Safari's Add to Dock does) and icon (PNG data), or nil when it can't be installed. The
+/// install waits for -finishAppInstallNamed:.
+- (void)prepareAppInstall:(void (^)(NSDictionary<NSString *, id> *_Nullable info))completion
+    NS_SWIFT_NAME(prepareAppInstall(_:));
+/// Installs it under `name` (nil cancels) in a window of its own and writes its launcher to ~/Applications/Lan Apps
+/// (+launchApp:profilePath: opens it). `completion` gets the app's id, or nil.
+- (void)finishAppInstallNamed:(nullable NSString *)name completion:(void (^)(NSString *_Nullable appID))completion
+    NS_SWIFT_NAME(finishAppInstall(named:completion:));
 - (void)executeJavaScript:(NSString *)script;
 /// Asks the page for its background colour again (-browser:didReportBackgroundColor:);
 /// pages can switch themes without a load.
@@ -467,6 +519,26 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// What the page area shows before a page reports its background: Arc's black while
 /// websites are dark, white while they are light.
 @property (class, nonatomic, readonly) NSColor *pageCanvasColor;
+/// The colour the page area shows between this page and the next one in the tab, from when the next takes the
+/// screen until it first draws ("#RRGGBB", LanCore's PageHandover); nil: +pageCanvasColor (GitHub #2070).
+@property (nonatomic, copy, nullable) NSString *handoverColor;
+/// The size, in points, of the page's picture on screen; zero when there is none to copy: a hidden or closed page, or
+/// one with no frame yet (GitHub #2230).
+@property (nonatomic, readonly) NSSize pictureSize;
+/// Copies `rect` of the page's picture (points from its top-left) into an image `pixels` large (zero: the screen's own
+/// pixels). It reads the frame already on screen: no DevTools session, no redraw, no encoding. `completion` is called
+/// once, on the main thread, with nil when there was nothing to copy; the image is good for the call.
+- (void)copyPictureInRect:(NSRect)rect pixels:(NSSize)pixels
+               completion:(void (^)(CGImageRef _Nullable image))completion NS_SWIFT_NAME(copyPicture(in:pixels:completion:));
+/// Reads the toolbar colour from the copied frame, in sRGB as macOS converts it, and hands over no image. When
+/// `overviewRect` is non-empty and the corner matches `canvasHex`, reads the overview too and reports whether
+/// anything besides the canvas was painted.
+- (void)sampleToolbarInRect:(NSRect)cornerRect
+               overviewRect:(NSRect)overviewRect
+             overviewPixels:(NSSize)overviewPixels
+                  canvasHex:(NSString *)canvasHex
+                 completion:(void (^)(NSString * _Nullable hex, BOOL painted))completion
+    NS_SWIFT_NAME(sampleToolbar(in:overview:overviewPixels:canvasHex:completion:));
 /// Runs script in this browser's DevTools frontend, if open (debug aid behind lan://debug?devtoolsjs=).
 - (void)executeJavaScript:(NSString *)script inDevTools:(BOOL)inDevTools;
 /// Runtime.evaluate (`params` without a context) in the main frame's isolated world `world`,
@@ -482,6 +554,12 @@ LAN_EXPORT @interface LanBrowser : NSObject
 /// `params` is a JSON object string; the completion gets the result JSON or an error.
 - (void)sendDevToolsMethod:(NSString *)method params:(NSString *)params
                 completion:(void (^)(NSString * _Nullable result, NSString * _Nullable error))completion;
+/// Scenarios: the page's DevTools host loses the page, as when Chrome shows a prerendered page in the tab, and a client
+/// new to it enables the Page domain there; the completion gets the answer.
+- (void)disconnectDevToolsHost:(void (^)(NSString *answer))completion;
+/// Scenarios: Chrome's crash report of a hung page's process, as "Exit page" in its "Page Unresponsive" dialog writes it.
+/// `found`: the page had a process to report on.
+- (void)dumpHungPage:(void (^)(BOOL found))completion;
 /// The page on screen's connection; nil before anything has committed.
 - (nullable LanSSLStatus *)sslStatus;
 - (void)notifyMoveOrResizeStarted;
@@ -494,7 +572,7 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Experiment: a Chrome-style (extension-capable) Views window; the handler gets its NSWindow.
 + (void)spikeChromeWindowWithURL:(NSString *)url handler:(void (^)(NSWindow *))handler;
 /// Host pages as Chrome-style windows (Chrome extensions, Chrome's docked
-/// DevTools) instead of embedded Alloy views. Set before any browser exists.
+/// DevTools) instead of embedded views. Set before any browser exists.
 + (void)setChromeHosting:(BOOL)enabled;
 + (BOOL)chromeHosting;
 /// Whether pages can be made ahead for the next tab (SparePages).
@@ -502,13 +580,20 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// The "Open Link in New Tab" item at the top of a page's context menu: its title and whether it
 /// opens its tab in the background. Read when a menu opens.
 + (void)setLinkMenuTitle:(NSString *)title opensInBackground:(BOOL)background;
+/// Lan's own page menu rows and shared extension text, in the app's display language (#2608).
++ (void)setSplitViewTitle:(NSString *)splitView littleWindowTitle:(NSString *)littleWindow captureImageTitle:(NSString *)captureImage;
++ (void)setManagedExtensionTitle:(NSString *)title removalHint:(NSString * _Nullable)hint;
 /// One of Chromium's strings in the language Chromium runs in, as its resource bundle has it
-/// (`$1` where a name goes, `&` before a mnemonic); nil before Chromium is ready. Chromium 159 has no
+/// (`$1` where a name goes, `&` before a mnemonic); nil before Chromium is up. Chromium 159 has no
 /// "Search $1 for Image": SearchWebForImage is that English template when Chromium runs in English, else nil.
 + (nullable NSString *)chromiumString:(LanChromiumString)string;
 /// Gets the Google Lens item's title when an image's menu opens (main thread) and gives the title
 /// of the image search item that replaces it, or nil to keep Chromium's item.
 + (void)setImageSearchTitle:(NSString *_Nullable (^)(NSString *lensTitle))block;
+/// Asks the app whether the page context menu should offer "Translate “…”" for the current selection
+/// (main thread) and what localized title to show, or nil to omit the item (#2131).
++ (void)setSelectionTranslateTitle:(NSString *_Nullable (^)(NSString *selection, BOOL hasLink,
+                                                            BOOL isPassword, BOOL canTranslate))block;
 /// Run in every frame of every page browser before the page's own scripts (and once in the
 /// document already loaded): `script` in the page's world, `isolatedScript` in the isolated
 /// world named `world` (invisible to the page). Set before browsers are created; set again (the filter
@@ -541,6 +626,15 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// calls `handler` on the main thread with its mode (0, 1 or 2, as above), and every profile
 /// already shows it (#630). Lan's own setWebsiteAppearance: doesn't call it.
 + (void)setWebsiteAppearanceChangeHandler:(nullable void (^)(NSInteger mode))handler;
+/// Engine-level Adaptive Dark Mode (Safari 27.3 design): darkens eligible light websites at paint time
+/// via Blink's DarkModeFilter per WebContents, with no DOM/CSS injection. `dark` is whether websites
+/// are in dark appearance, `everywhere` is the global switch, `sites` maps exact lowercase hosts to
+/// YES (force dark) / NO (keep light), and `lightSubdomainHosts` lists lowercase domains whose
+/// subdomains are kept light. Updates open pages live without reloading.
++ (void)setAdaptiveDarkMode:(BOOL)dark
+                 everywhere:(BOOL)everywhere
+                      sites:(NSDictionary<NSString *, NSNumber *> *)sites
+        lightSubdomainHosts:(NSArray<NSString *> *)lightSubdomainHosts;
 /// Chromium's secure DNS setting (chrome://settings/security), app-wide in Local State:
 /// `dns_over_https.mode` and `dns_over_https.templates` as Chromium holds them now. nil
 /// before Chromium is ready and once quitting starts.
@@ -568,7 +662,10 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// for each in the same order the profile folders that load it ("Default|Profile <id>", "*"
 /// for every profile), comma-separated; nil when every one loads in every profile.
 + (void)setExtensionPaths:(NSArray<NSString *> *)paths profiles:(nullable NSString *)profiles;
-/// `locale` is Chromium's application locale ("zh-CN"); nil uses the default locale.
+/// Command-line arguments forwarded to Chromium when Lan filters out switches on the everyday profile
+/// (ChromiumArguments; guarded with responds(to:) on older Lan.engine builds).
++ (void)setArguments:(NSArray<NSString *> *)arguments;
+/// `locale` is Chromium's application locale ("zh-CN"); nil leaves Chromium's en-US.
 + (BOOL)initializeWithCachePath:(NSString *)cachePath
                  userAgentProduct:(NSString *)product
                           logPath:(NSString *)logPath
@@ -580,7 +677,8 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 + (void)setEnabledFeatures:(NSArray<NSString *> *)features;
 /// Runs the Chromium-integrated AppKit run loop. Returns after -quitMessageLoop.
 + (void)runMessageLoop;
-/// Runs `block` once Chromium is up and before the app finishes launching, inside +runMessageLoop.
+/// Runs `block` once Chromium is up and before the app finishes launching: from inside -runMessageLoop (ChromeMain
+/// starts it there).
 + (void)whenReady:(void (^)(void))block;
 + (void)quitMessageLoop;
 + (void)shutdown;
@@ -590,12 +688,23 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// The last incognito window closed: the next incognito page starts a fresh
 /// off-the-record profile (no cookies or storage carried over).
 + (void)endIncognitoSession;
-/// YES when another Lan is running and was told about this launch (exit quietly).
-/// Read after +runMessageLoop returns.
+/// A clean MCP session ("Agent Clean <UUID>") ended: closes its host browser and destroys its
+/// off-the-record profile.
++ (void)endAgentCleanSession:(NSString *)sessionKey;
+/// How many clean MCP sessions still have an off-the-record profile (tests: none stays after its connection, #2273).
++ (NSInteger)agentCleanProfileCount;
+/// YES: Chromium's DevTools pipe is put straight over /dev/null on descriptors 3 and 4, so Lan keeps holding them until
+/// then and no other thread's file gets one (crash-launch-pipe-race). An engine without this method needs them closed.
++ (BOOL)takesHeldPipeDescriptors;
+/// YES when another Lan is running and was told about this launch (exit quietly): after -runMessageLoop returns.
 + (BOOL)anotherInstanceWasNotified;
 /// Called in the running instance when another launch is handed over.
 + (void)setRelaunchHandler:(void (^)(NSArray<NSString *> *urls))handler;
-/// An extension's chrome.tabs.create (scripts/cef-patches/extension-tabs-create.patch): the
+/// A tool on this Mac wants to debug Lan over Chromium's DevTools protocol, with "Allow remote debugging" on at
+/// chrome://inspect (off until the user turns it on, #2427). Asked once per connection, on the main thread; the
+/// handler calls `answer` once, whenever the user has decided. Refused without a handler.
++ (void)setRemoteDebuggingHandler:(void (^)(void (^answer)(BOOL allow)))handler;
+/// An extension's chrome.tabs.create (chromium/lan/bridge.mm): the
 /// handler gets the URL, the Chromium profile folder the extension runs in, whether the tab
 /// opens behind, and the page Chromium offers it through (the extension's current window).
 /// It returns the popup host (a LanBrowser made with a nil url) of the tab it opened, whose
@@ -609,6 +718,36 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// ("Default", "Profile <id>"; nil off the record); Chrome's own window for it is closed.
 /// Popup-type windows (windows.create({type: "popup"})) stay Chrome's windows.
 + (void)setStrayPageHandler:(void (^)(NSString *url, NSString * _Nullable profile))handler;
+/// Tab groups in the hidden Browsers that hold Lan's pages, which only an extension makes (chrome.tabs.group,
+/// chrome.tabGroups.update, chrome.tabs.ungroup): after a change to a group, once the change is done, the handler gets
+/// on the main thread the group's id (the engine's, for as long as the group lives), its title, its colour
+/// (tab_groups::TabGroupColorId: 0 grey, 1 blue, 2 red, 3 yellow, 4 green, 5 pink, 6 purple, 7 cyan, 8 orange) and
+/// its pages of Lan's in the tab strip's order; no pages once the group closed. Several changes to a group in one task
+/// come as one call. Chrome's ephemeral groups (its focus mode) are left out until Chrome promotes one. Not in an
+/// engine built before it: ask respondsToSelector: first.
++ (void)setExtensionTabGroupHandler:(nullable void (^)(NSString *groupID, NSString *title, NSInteger color,
+                                                       NSArray<LanBrowser *> *pages))handler;
+/// On the main thread: the id of the extension whose chrome.tabs.group made the tab group `groupID` (the group
+/// handler's id), while the group lives; nil once it closed, and for a group made while no group handler was set.
+/// Chrome keeps no extension with a group, so the engine notes it as the group is made, before the group handler hears
+/// of the group. A second extension that adds tabs to the group or renames it doesn't change it. Not in an engine built
+/// before it: ask respondsToSelector: first.
++ (nullable NSString *)extensionThatMadeTabGroup:(NSString *)groupID;
+/// Changes the tab group `groupID` (the group handler's id) as the person did in the sidebar, so extensions see it as
+/// they see a change in Chrome's own tab strip: its title and its colour (tab_groups::TabGroupColorId, as in the group
+/// handler), nil to keep either, then the pages that join it at its end, then the pages that leave it. A page that
+/// joins leaves the group it was in, and is no longer pinned if an extension pinned it. A page whose tab is in another
+/// Browser than the group's (a window an extension opened) is skipped. Returns the group's pages afterwards, in the tab
+/// strip's order: none when no page of Lan's is left in it; the group closes with its last tab. nil, with nothing
+/// changed, when no such group is there, for an ephemeral one, while its Browser closes, and once quitting starts. The
+/// group handler hears of the change too, in a later task. On the main thread, in a task of its own: a page's delegate
+/// can be called in the middle of a change to the tab strip, and Chromium CHECKs that a second one doesn't start inside
+/// it. Not in an engine built before it: ask respondsToSelector: first.
++ (nullable NSArray<LanBrowser *> *)editTabGroup:(NSString *)groupID
+                                           title:(nullable NSString *)title
+                                           color:(nullable NSNumber *)color
+                                     addingPages:(NSArray<LanBrowser *> *)adding
+                                   removingPages:(NSArray<LanBrowser *> *)removing;
 /// Where a new page's (or DevTools') Chromium window is first shown, in screen coordinates, given
 /// its size; an empty rect leaves it where Chromium made it, the top left corner of the primary
 /// display (GitHub #354). Asked on the main thread, before the window shows.
@@ -632,12 +771,19 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Test hook: the next page context menu runs Chromium's command `name` (an IDC name, such as
 /// "IDC_VIEW_SOURCE") as if it had been picked, instead of showing. NO for an unknown name.
 + (BOOL)runNextPageMenuCommand:(NSString *)name;
+/// Test hook: the toast Chrome shows over a page host window (its "Image copied", #2058): "none", or
+/// "showing <n>" with its ToastId number.
++ (NSString *)chromeToastState;
 /// Where a page's download is saved (GitHub #190): the handler gets the browser's profile folder
 /// (nil for Default and off the record) and the file name Chromium suggests, and calls `completion`
 /// on the main thread with the full path to save to, or nil to cancel the download (a save panel
 /// the user closed). Without a handler downloads go to ~/Downloads.
 + (void)setDownloadDestinationHandler:(void (^)(NSString * _Nullable profilePath, NSString *suggestedName,
                                                 void (^completion)(NSString * _Nullable path)))handler;
+/// As `setDownloadDestinationHandler:`, with `saveAs` YES for a download the page's menu asked a place for (Save
+/// Image As…, Save Link As…, an extension's saveAs: true), which opens the save panel as in Chrome (#2321).
++ (void)setSaveAsDownloadDestinationHandler:(void (^)(NSString * _Nullable profilePath, NSString *suggestedName, BOOL saveAs,
+                                                      void (^completion)(NSString * _Nullable path)))handler;
 /// Pauses, resumes or cancels a download still in progress, from its row's menu (GitHub #272); NO
 /// when Chromium has no download in progress by that id. Its next update reports the change.
 + (BOOL)controlDownload:(uint32_t)identifier action:(LanDownloadControl)action;
@@ -646,6 +792,10 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// code; `site` the host (nil for incognito, Lan's own pages or a closed tab). Never a URL.
 /// On the main thread. Chrome's "Page Unresponsive" dialog still shows.
 + (void)setProcessEventHandler:(void (^)(NSString *kind, NSString *detail, NSString *_Nullable site))handler;
+/// A page's process ended (`ended`: how, as setProcessEventHandler's detail; `code`: its exit code, or the signal that
+/// ended it), or the page has one again (`ended` empty). Lan shows Arc's crashed tab over the page (#2360). On the main
+/// thread. Check respondsToSelector: on older engines.
++ (void)setPageEndedHandler:(void (^)(LanBrowser *browser, NSString *ended, NSInteger code))handler;
 /// YES for a popup window an extension opened (kept by the stray page handling).
 + (BOOL)isExtensionWindow:(NSWindow *)window;
 /// YES for the Chrome-style window hosting one of Lan's own browsers.
@@ -665,14 +815,19 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// "element=<0|1> shown=<0|1>" per profile's hidden Browser on the engine: whether Chrome finds the browser element its
 /// Settings look for, for lan://debug?hostBrowserView=.
 @property (class, nonatomic, readonly) NSString *pageHostBrowserViewReadout;
-/// Hides or restores each page host's view. clear-browsing-data-cancel.scenario hides it to exercise the
-/// Settings dialog when Chrome can't find its browser element. Only the Chromium engine has these views.
+/// "lan=<0|1> active=<0|1>" per profile's hidden Browser on the engine: whether the Lan window it rides along with is
+/// key or main in the active app, and whether Chrome paints it (and the bubbles on it) as active, for
+/// lan://debug?hostPaintsActive= (GitHub #1595).
+@property (class, nonatomic, readonly) NSString *pageHostPaintsActiveReadout;
+/// Scenarios only: hides (or shows again) each hidden Browser's view, so Chrome finds no browser element, as on the
+/// Mac where Clear browsing data's Cancel crashed.
 + (void)setPageHostBrowserViewsHidden:(BOOL)hidden;
-/// Starts a renderer while Chrome's extensions system is still handling the previous renderer's exit.
-/// In 0.1.52 and 0.1.54 the new process reached a CHECK on launch. Only the Chromium engine runs this test
-/// and writes its steps to Chrome's log ("renderer reuse: …").
+/// Scenarios only: a renderer process started inside the notice that the one before it ended, before Chrome's
+/// extensions system heard of the end; it CHECKed once that process launched (0.1.52 and 0.1.54 crash reports).
+/// Its steps go to Chrome's log ("renderer reuse: …").
 + (void)reuseRendererInsideExitNotice;
 + (NSString *)chromiumVersion;
+/// Retained for hosts built against early Lan.engine releases.
 + (NSString *)cefVersion;
 /// YES when the browser-level DevTools pipe is up (it needs fds 3/4 free at start-up).
 + (BOOL)hasBrowserDevTools;
@@ -689,6 +844,11 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 + (void)fetchPluginURL:(NSString *)url headers:(nullable NSDictionary<NSString *, NSString *> *)headers
           profilePath:(nullable NSString *)profilePath
            completion:(void (^)(NSInteger status, NSString *finalURL, NSString *mimeType, NSString *body))completion;
+/// fetchPluginURL as a POST of `json` (application/json), for a service whose lists only answer one (Notion, #1918).
++ (void)postPluginURL:(NSString *)url json:(NSString *)json
+             headers:(nullable NSDictionary<NSString *, NSString *> *)headers
+         profilePath:(nullable NSString *)profilePath
+          completion:(void (^)(NSInteger status, NSString *finalURL, NSString *mimeType, NSString *body))completion;
 /// Same, inside an attached target's session (Target.attachToTarget with flatten).
 + (void)sendBrowserDevToolsMethod:(NSString *)method params:(NSString *)params sessionID:(nullable NSString *)sessionID
                        completion:(void (^)(NSString * _Nullable result, NSString * _Nullable error))completion;
@@ -698,12 +858,15 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Default), as JSON. Chromium writes it to Preferences ~10 s after a change. nil until
 /// that profile has loaded.
 + (nullable NSString *)extensionSettingsForProfile:(nullable NSString *)profilePath;
-/// Counts tab animations started in hidden page-host windows since launch. tabs-close-together.scenario
-/// expects zero because these windows never appear on screen.
+/// Tab animations started in the tab strips of the (never shown) windows that hold Lan's pages, since launch
+/// (crash-tab-close-animation: they don't animate).
 + (NSInteger)pageHostTabAnimations;
-/// Frees a system allocation while its zone is absent from the zone table, as can happen while PartitionAlloc
-/// moves its own zone to the front at launch. Returns the result for allocator-zone-swap-free.scenario.
+/// A system zone's block freed while that zone is out of the zone table, as PartitionAlloc moving its zone first at
+/// load leaves it (crash-allocator-zone-swap-race). Says what happened.
 + (NSString *)debugFreeWhileDefaultZoneMoves;
+/// A file stream let go with its file open, and the task that would close it deleted unrun, as the thread pool does at
+/// quit (crash-quit-file-guard: macOS killed Lan for closing a descriptor the stream guarded). Says what happened.
++ (NSString *)debugFileStreamCloseDropped;
 /// Shared extensions (GitHub discussion #595): by profile folder name ("Default", "Profile <id>"), the extensions Lan
 /// keeps installed there. Chrome can't remove them then (chrome://extensions has no Remove, chrome.management.uninstall
 /// and the Web Store's "Remove from Chrome" are refused) and chrome://extensions says "Managed by Lan". Replaces the
@@ -716,6 +879,14 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 + (void)installWebStoreExtension:(NSString *)extensionID manifest:(NSString *)manifestJSON
                      profilePath:(nullable NSString *)profilePath
                       completion:(void (^)(NSString * _Nullable error))completion;
+/// Installs the signed package `file` (.crx) in a loaded profile (nil profilePath is Default), for an extension the Web
+/// Store doesn't have, such as uBlock Origin's own releases (#2521): no prompt, the package must be `extensionID`'s and
+/// may not ask for more than `manifestJSON` (the copy the person has), and Chrome updates it from its own update address.
+/// The completion is installWebStoreExtension's.
++ (void)installPackage:(NSString *)file extension:(NSString *)extensionID manifest:(NSString *)manifestJSON
+           profilePath:(nullable NSString *)profilePath
+            completion:(void (^)(NSString * _Nullable error))completion
+    NS_SWIFT_NAME(installPackage(_:extension:manifest:profilePath:completion:));
 /// Uninstalls an extension from a loaded profile (nil profilePath is Default) with its data, as chrome://extensions'
 /// Remove does, without asking. NO when the profile hasn't loaded (this doesn't load it), the extension isn't there,
 /// or a policy keeps it: take it out of setManagedExtensionIDs first.
@@ -740,6 +911,15 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Puts a profile's pref back to Chromium's default (PrefService::ClearPref). NO when the profile hasn't
 /// loaded, a policy holds the pref, or Chromium has no pref of that name.
 + (BOOL)resetPreference:(NSString *)name forProfile:(nullable NSString *)profilePath;
+/// The sites a profile lets open a kind of link (navigator.registerProtocolHandler: Gmail for mailto:, GitHub #1103),
+/// as chrome://settings/handlers lists them: the allowed ones by scheme, then the ones turned down. Each row: scheme,
+/// url (the site's address, %s for the link), host, isDefault (links of that kind go to it), blocked (turned down: it
+/// doesn't ask again). nil profilePath is Default. Empty when the profile hasn't loaded.
++ (NSArray<NSDictionary<NSString *, id> *> *)linkHandlersForProfile:(nullable NSString *)profilePath;
+/// Forgets a row of linkHandlersForProfile: an allowed site stops opening that kind of link, a turned-down one may ask
+/// again. NO when the profile hasn't loaded or the row isn't there.
++ (BOOL)removeLinkHandler:(NSString *)scheme url:(NSString *)url blocked:(BOOL)blocked
+              profilePath:(nullable NSString *)profilePath NS_SWIFT_NAME(removeLinkHandler(_:url:blocked:profilePath:));
 /// The profile's Chromium history (nil profilePath is Default) searched for `text`, as Arc's command bar asks
 /// the profile's HistoryService (GitHub #730): every page whose title or address has a word starting with each
 /// typed word, the most recently visited first, at most `maxCount`. Each row: url, title, visitCount, typedCount,
@@ -751,32 +931,66 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Arc's command bar Delete Suggestion does (GitHub #779). NO when the profile hasn't loaded or `url` isn't an
 /// address; this doesn't load the profile.
 + (BOOL)deleteHistoryURL:(NSString *)url profilePath:(nullable NSString *)profilePath;
-/// Import pages from a read-only SQLite copy, skipping URLs already in history.
-/// Completion reports the count added, -1 for unreadable input or missing history, or -2 to retry later.
+/// Lan's sidebar in the profile's Chrome bookmarks (nil profilePath is Default; SidebarBookmarks in LanCore), so
+/// chrome://bookmarks lists its spaces, folders and pinned tabs and its Export writes them: `folders` is
+/// SidebarBookmarks.plist's tree, kept in the profile's bookmarks bar ahead of bookmarks made in Chrome, which stay as
+/// they are. A profile that hasn't loaded takes it when it loads; this doesn't load one. Only the Chromium engine.
++ (void)setSidebarBookmarks:(NSArray<NSDictionary<NSString *, id> *> *)folders profilePath:(nullable NSString *)profilePath;
+/// The profile's bookmarks bar for lan://debug, a line a bookmark ("<indent><title> <url>", "<title>/" for a folder,
+/// " *" after one that is Lan's); nil while the profile or its bookmarks haven't loaded. Only the Chromium engine.
++ (nullable NSString *)sidebarBookmarksOutlineForProfile:(nullable NSString *)profilePath;
+/// Brings another browser's whole history into the profile's Chromium history (nil profilePath is Default), as Arc's
+/// import fills its profiles' history (GitHub #1726, #1761): the rows `query` reads from the SQLite file at `database`
+/// (url, title, visit_count, typed_count, last_visit_time in Chromium's microseconds since 1601), a batch per turn of
+/// the history thread, so ⌘T keeps answering and nothing waits on it. Pages the history has already stay as they are,
+/// so running it again adds nothing. Loads the profile if it hasn't. `completion` on the main queue with the pages
+/// added, -1 when the file can't be read or the profile has no history, -2 when the engine isn't up or Lan is
+/// quitting (try again later); it never runs when Lan quits while the history takes the rows.
 + (void)importHistoryFrom:(NSString *)database query:(NSString *)query profilePath:(nullable NSString *)profilePath
                completion:(void (^)(NSInteger added))completion;
+/// Called on the main thread, at most once per run, when Chromium gives up on the GPU and draws on the CPU until the app
+/// restarts, as it does after three crashes of the GPU process close together (GitHub #2637). Never on a Mac whose GPU
+/// Chromium doesn't use to begin with. Not in an engine built before it: ask respondsToSelector: first.
++ (void)setGraphicsFallbackHandler:(void (^)(void))handler;
+/// Arc's site searches into the profile's keywords (nil profilePath is Default), where Arc put them (GitHub #2563):
+/// `steps` are LanCore SiteSearchSeed.Step's fields, each checked against the keywords once they have loaded, so one the
+/// table has overtaken does what fits it now. Doesn't load the profile. `completion` on the main queue: YES once the
+/// steps are in the profile's keywords (Chromium writes them to Web Data a few seconds later), NO when the profile
+/// hasn't loaded, Lan is quitting or a seed already waits for this profile's keywords (try again later).
++ (void)seedSiteSearches:(NSArray<NSDictionary<NSString *, NSString *> *> *)steps profilePath:(nullable NSString *)profilePath
+              completion:(void (^)(BOOL applied))completion;
 /// Whether a profile (nil is Default) has loaded in this session: 2 ready, 1 loading (its prefs are being
 /// read), 0 not asked for, so nothing in this process has its Preferences file open.
 + (NSInteger)loadStateOfProfile:(nullable NSString *)profilePath;
+/// The sites installed as apps in a loaded profile (nil is Default): id, name, startURL, scope (Discussion #470).
++ (NSArray<NSDictionary<NSString *, id> *> *)installedAppsForProfile:(nullable NSString *)profilePath;
+/// Removes an installed app and its launcher. `completion` (main queue) says whether it went.
++ (void)uninstallApp:(NSString *)appID profilePath:(nullable NSString *)profilePath
+          completion:(void (^)(BOOL removed))completion;
+/// Asked for a link clicked in an installed app's window to a page outside the app (url, the app's scope, its profile
+/// folder): YES when Lan opened it itself, which stops it in the app. nil keeps every link in the app.
++ (void)setInstalledAppLinkHandler:(nullable BOOL (^)(NSString *url, NSString *scope, NSString *profile))handler;
+/// Opens an installed app in its window. NO when the profile hasn't loaded or has no such app.
++ (BOOL)launchApp:(NSString *)appID profilePath:(nullable NSString *)profilePath;
 /// Called on the main queue with a profile's path once it has loaded (not Default, which loads first).
 + (void)setProfileLoadedHandler:(nullable void (^)(NSString *profilePath))handler;
+/// Scenarios: loads Chrome's System profile, as its profile picker does (Manage profiles, a locked profile); the
+/// completion gets "system" once it has loaded and every observer of new profiles has run.
++ (void)loadSystemProfile:(void (^)(NSString *answer))completion;
 /// Called on the main queue after a loaded profile's `extensions.settings` changed: an
 /// extension installed, enabled, disabled or removed.
 + (void)setExtensionSettingsChangeHandler:(nullable void (^)(void))handler;
+/// Reclaims allocator, cache, spare renderer, compositor frame, and GPU/background-renderer memory across processes.
++ (void)trimMemoryWithAppHidden:(BOOL)appHidden immediate:(BOOL)immediate
+    NS_SWIFT_NAME(trimMemory(appHidden:immediate:));
 @end
 
-/// Set LanApplication as NSPrincipalClass and call +sharedApplication before starting the engine.
+/// NSApplication subclass Chrome's framework requires (LAN_APPLICATION_SUPERCLASS above). Set as
+/// NSPrincipalClass and created with +sharedApplication before anything else.
 LAN_EXPORT @interface LanApplication : LAN_APPLICATION_SUPERCLASS
 /// How many requests to bring Lan to the front, made while it was in the background, went
 /// through (a background test copy counts them, then refuses them all).
 @property (class, readonly) NSInteger backgroundActivations;
 @end
-
-/// Calls `[parent addChildWindow:child ordered:place]` and `[child orderFront:nil]`. On a macOS 27.0 beta,
-/// attaching Lan's Picture in Picture overlay made a remote view raise an exception that Swift couldn't catch
-/// (pip-attach-throws.scenario). Returns the exception's name and reason, or nil on success.
-/// Implemented in the app's ChromiumEngine.m.
-FOUNDATION_EXTERN NSString *_Nullable LanAttachChildWindow(NSWindow *parent, NSWindow *child, NSWindowOrderingMode place)
-    NS_SWIFT_NAME(lanAttachChildWindow(_:_:ordered:));
 
 NS_ASSUME_NONNULL_END

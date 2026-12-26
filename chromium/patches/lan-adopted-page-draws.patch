@@ -1,0 +1,89 @@
+Lan: a page that leaves a window of Chrome's draws through Cocoa again. The
+first time a page's view gets a parent ui::Layer (Chrome's window shows it),
+Chrome switches its NSView's own drawing off for good. An extension's
+windows.create({url}) page is the active tab of Chrome's window before Lan
+takes it into a tab of its own (StrayWindows::TakePages, DetachPages): the
+page went on drawing with a compositor of its own and its readout said so,
+but the NSView dropped every frame, and the tab stayed white until a reload
+made a new view (GitHub #1269). Losing the parent layer now switches the
+in-process NSView's drawing back on, before the compositor of its own takes
+over, as for every page Lan hosts. A page shown in Chrome's window again has
+it switched off again.
+
+diff --git a/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.h b/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.h
+--- a/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.h
++++ b/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.h
+@@ -63,6 +63,9 @@
+                    uint64_t popup_parent_ns_view_id) override;
+   void SetParentWebContentsNSView(uint64_t parent_ns_view_id) override;
+   void DisableDisplay() override;
++  // Lan: undoes DisableDisplay, for a page that leaves Chrome's window for
++  // one of Lan's (in-process only).
++  void LanEnableDisplay();
+   void MakeFirstResponder() override;
+   void SetBounds(const gfx::Rect& rect) override;
+   void SetCALayerParams(gfx::CALayerParams ca_layer_params) override;
+diff --git a/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.mm b/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.mm
+--- a/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.mm
++++ b/content/app_shim_remote_cocoa/render_widget_host_ns_view_bridge.mm
+@@ -118,6 +118,21 @@
+   SetBackgroundColor(SK_ColorTRANSPARENT);
+   display_ca_layer_tree_.reset();
+   display_disabled_ = true;
++}
++
++void RenderWidgetHostNSViewBridge::LanEnableDisplay() {
++  if (!display_disabled_)
++    return;
++  display_disabled_ = false;
++  display_ca_layer_tree_ =
++      std::make_unique<ui::DisplayCALayerTree>(background_layer_);
++  // The tree's flipped layer starts at 0x0 and follows the view's layer by
++  // autoresizing, which adds each change in size. Made for a new view, that
++  // comes to the view's size; made here, for a view that has one already, it
++  // stayed off by that size, and every frame sat shifted by how much the page
++  // grew from Chrome's window to its tab (GitHub #1431). It takes the view's
++  // size now, and follows it from there.
++  background_layer_.sublayers.lastObject.frame = background_layer_.bounds;
+ }
+
+ void RenderWidgetHostNSViewBridge::SetBounds(const gfx::Rect& rect) {
+diff --git a/content/browser/renderer_host/render_widget_host_view_mac.h b/content/browser/renderer_host/render_widget_host_view_mac.h
+--- a/content/browser/renderer_host/render_widget_host_view_mac.h
++++ b/content/browser/renderer_host/render_widget_host_view_mac.h
+@@ -666,6 +666,11 @@
+   // page Lan hosts never does: it sits in Lan's window, beside its sidebar.
+   bool lan_has_parent_ui_layer_ = false;
+
++  // Lan: whether a parent ui::Layer switched the in-process NSView's own
++  // drawing off. A page that leaves Chrome's window for one of Lan's has it
++  // switched back on (SetParentUiLayer).
++  bool lan_display_disabled_ = false;
++
+   // Whether or not the NSView's NSWindow is the key window.
+   bool is_window_key_ = false;
+
+diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/content/browser/renderer_host/render_widget_host_view_mac.mm
+--- a/content/browser/renderer_host/render_widget_host_view_mac.mm
++++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
+@@ -421,6 +421,20 @@
+     // changes (e.g, due to MigrateNSViewBridge), see
+     // https://crbug.com/1222976#c49.
+     ns_view_->DisableDisplay();
++    lan_display_disabled_ = true;
++  } else if (lan_display_disabled_ && in_process_ns_view_bridge_ &&
++             ns_view_ == in_process_ns_view_bridge_.get()) {
++    // Lan: a page leaving a window of Chrome's draws through Cocoa again, as
++    // every page Lan hosts does. An extension's windows.create({url}) page
++    // was the active tab of a Chrome window before it became a Lan tab: its
++    // frames went on (the compositor of its own takes over below), but the
++    // NSView dropped every one, so the tab stayed white (GitHub #1269).
++    // Before the compositor switches, so its first frame is shown.
++    in_process_ns_view_bridge_->LanEnableDisplay();
++    lan_display_disabled_ = false;
++    background_layer_color_ = SK_ColorTRANSPARENT;
++    if (std::optional<SkColor> color = GetBackgroundColor())
++      SetBackgroundLayerColor(*color);
+   }
+   if (browser_compositor_)
+     browser_compositor_->SetParentUiLayer(parent_ui_layer);

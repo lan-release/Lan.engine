@@ -17,6 +17,8 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))  # python3 -I omits the script directory.
+import rebrand_strings  # noqa: E402
 
 
 def series(patches: pathlib.Path) -> list[pathlib.Path]:
@@ -96,10 +98,20 @@ def hook(work: pathlib.Path) -> None:
         p.write_text(s[:j + len(anchor)] + '      "//lan:core",\n' + s[j + len(anchor):])
 
 
-def pristine(src: pathlib.Path, path: str) -> bytes | None:
-    """Chrome's own copy of a file (the checkout's HEAD), or None for a file a patch adds."""
-    r = subprocess.run(["git", "-C", str(src), "show", f"HEAD:{path}"], capture_output=True)
-    return r.stdout if r.returncode == 0 else None
+def pristine(src: pathlib.Path, paths: list[str]) -> dict[str, bytes | None]:
+    """Read the original files in one git process. New files have no entry in HEAD."""
+    r = subprocess.run(["git", "-C", str(src), "cat-file", "--batch"], check=True, capture_output=True,
+                       input="".join(f"HEAD:{p}\n" for p in paths).encode())
+    out, at = {}, 0
+    for path in paths:
+        end = r.stdout.index(b"\n", at)
+        header = r.stdout[at:end].split()
+        if header[-1] == b"missing":
+            out[path], at = None, end + 1
+            continue
+        size = int(header[2])
+        out[path], at = r.stdout[end + 1:end + 1 + size], end + 1 + size + 1
+    return out
 
 
 def main() -> int:
@@ -115,11 +127,12 @@ def main() -> int:
     paths = set().union(*(touched(p) for p in patches)) if patches else set()
     if not args.no_hooks:
         paths |= {h[0] for h in HOOKS} | {BUILD_GN}
+        # Chromium's product strings and their translations say Lan (rebrand_strings.py).
+        paths |= set(rebrand_strings.files(lambda path: (pristine(src, [path])[path] or b"").decode("utf-8")))
 
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        for path in paths:
-            data = pristine(src, path)
+        for path, data in pristine(src, sorted(paths)).items():
             if data is not None:
                 (work / path).parent.mkdir(parents=True, exist_ok=True)
                 (work / path).write_bytes(data)
@@ -134,6 +147,7 @@ def main() -> int:
                 return 1
         if not args.no_hooks:
             hook(work)
+            rebrand_strings.apply(work, rebrand_strings.grit_ids(src))
 
         for path in sorted(paths):
             made, target = work / path, src / path

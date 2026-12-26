@@ -8,28 +8,37 @@
 //
 // What isn't done yet does nothing and returns an empty answer. Each such method says "Not yet".
 
-// LanEngine.h's properties are synthesized as the CEF bridge has them; Chrome's own code spells it out.
+// LanEngine.h's properties are synthesized implicitly; Chrome's own code spells it out.
 #pragma clang diagnostic ignored "-Wobjc-missing-property-synthesis"
 
 #define LAN_APPLICATION_SUPERCLASS BrowserCrApplication
 #import "chrome/browser/chrome_browser_application_mac.h"
 #import "lan/LanEngine.h"
 
+#include "lan/adaptive_dark_policy.h"
 #include "lan/bridge.h"
 #include "lan/LanContentBlocker.h"
 #include "lan/downloads.h"
+#include "lan/extension_install_prompt.h"
+#include "lan/password_prompt.h"
 #include "lan/fetch.h"
+#include "lan/graphics_fallback.h"
 #include "lan/history.h"
+#include "lan/web_apps.h"
 #include "lan/managed_extensions.h"
 #include "lan/page_protocol.h"
-#include "lan/password_prompt.h"
 #include "lan/permission_prompt.h"
 #include "lan/profile_prefs.h"
 #include "lan/quit_state.h"
+#include "lan/sidebar_bookmarks.h"
+#include "lan/site_search.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -38,13 +47,38 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "base/no_destructor.h"
+#include "base/apple/scoped_cftyperef.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/feature_list.h"
+#include "base/memory/memory_pressure_level.h"
+#include "base/memory/weak_ptr.h"
+#include "base/memory_coordinator/memory_limit.h"
+#include "base/memory_coordinator/memory_pressure_source.h"
+#include "base/memory_coordinator/traits.h"
+#include "base/task/thread_pool.h"
+#include "base/timer/timer.h"
+#include "components/viz/client/frame_eviction_manager.h"
+#include "content/public/browser/back_forward_cache.h"
+#include "content/public/browser/browser_memory_coordinator.h"
+#include "content/public/browser/spare_render_process_host_manager.h"
+#include "content/public/browser/visibility.h"
+#include "content/public/common/child_process_id.h"
+#include "content/public/common/memory_coordinator/memory_coordinator_policy.h"
+#include "content/public/common/memory_coordinator/predicate_memory_coordinator_policy.h"
+#include "content/public/common/process_type.h"
+#include "partition_alloc/memory_reclaimer.h"
+#include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/files/file.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
@@ -53,25 +87,37 @@
 #include "base/strings/sys_string_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/task/task_runner.h"
+#include "base/task/bind_post_task.h"
+#include "base/token.h"
 #include "base/version_info/version_info.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
+#include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
+#include "components/custom_handlers/protocol_handler.h"
+#include "components/custom_handlers/protocol_handler_registry.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/renderer_context_menu/render_view_context_menu_base.h"
 #include "content/public/browser/context_menu_params.h"
+#include "third_party/blink/public/common/context_menu_data/edit_flags.h"
 #include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
+#include "third_party/blink/public/mojom/forms/form_control_type.mojom.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/menus/simple_menu_model.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/hang_monitor/hang_crash_dump.h"
 #include "chrome/browser/printing/print_view_manager_common.h"
+#include "chrome/browser/devtools/chrome_devtools_manager_delegate.h"
 #include "chrome/browser/devtools/devtools_toggle_action.h"
 #include "chrome/browser/devtools/devtools_window.h"
+#include "chrome/browser/lan_debugging_hook.h"
 #include "chrome/browser/lan_engine_hooks.h"
+#include "chrome/browser/lan_extension_install_hook.h"
 #include "chrome/browser/lan_password_prompt_hook.h"
 #include "chrome/browser/lan_permission_hook.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
@@ -80,15 +126,24 @@
 #include "chrome/browser/lifetime/termination_notification.h"
 #include "chrome/browser/permissions/system/system_permission_settings.h"
 #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+#include "chrome/browser/history/history_tab_helper.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
 #include "chrome/browser/ui/exclusive_access/keyboard_lock_controller.h"
+#include "chrome/browser/profiles/profile_destroyer.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/renderer_updater.h"
+#include "chrome/common/chrome_render_frame.mojom.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
+#include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/unload_controller.h"
@@ -98,9 +153,11 @@
 #include "components/saved_tab_groups/public/types.h"
 #include "components/tab_groups/tab_group_color.h"
 #include "components/tab_groups/tab_group_id.h"
+#include "components/tab_groups/tab_group_visual_data.h"
 #include "components/javascript_dialogs/tab_modal_dialog_manager.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/tabs/public/tab_group.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -115,10 +172,13 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/browser_child_process_host_iterator.h"
 #include "content/public/browser/child_process_termination_info.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_process_host_observer.h"
 #include "content/public/browser/site_instance.h"
+#include "content/public/common/process_type.h"
+#include "content/public/common/referrer.h"
 #include "content/public/common/result_codes.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -157,12 +217,21 @@
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "skia/ext/skia_utils_mac.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/utils/mac/SkCGUtils.h"
+#include "ui/gfx/geometry/rect_conversions.h"
+#include "ui/gfx/geometry/size_conversions.h"
 #include "ui/gfx/image/image.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "net/base/file_stream.h"
 #include "net/base/net_errors.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "ui/base/base_window.h"
 #include "extensions/browser/view_type_utils.h"
+#include "extensions/common/constants.h"
 #include "extensions/common/mojom/context_type.mojom.h"
 #include "extensions/browser/permissions/active_tab_permission_granter.h"
 #include "extensions/browser/permissions/site_permissions_helper.h"
@@ -183,15 +252,21 @@
 #include "extensions/browser/api/declarative_net_request/ruleset_manager.h"
 #include "extensions/common/api/declarative_net_request/constants.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
+#include "chrome/browser/extensions/extension_install_prompt_show_params.h"
 #include "extensions/common/mojom/view_type.mojom.h"
 #include "ui/views/controls/webview/lan_hosted_page.h"
+#include "ui/views/controls/webview/webview.h"
 #include "ui/compositor/compositor.h"
 #include "ui/views/widget/widget.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/interaction/browser_elements.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+#include "chrome/browser/ui/toasts/api/toast_id.h"
+#include "chrome/browser/ui/toasts/toast_controller.h"
 #include "ui/base/interaction/element_tracker.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_utils.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -200,12 +275,13 @@ extern "C" int LanEngineMain(int argc, const char** argv);
 
 @interface LanBrowser ()
 - (void)adoptContents:(content::WebContents*)contents;
-/// The new setDocumentStartScript: scripts for the page's next document (#845).
-- (void)refreshDocumentStartScripts;
 /// The page's Boost colorize for its WebPreferences (#602), empty for none.
 - (std::string)boostTintForPrefs;
 - (void)contentsCreated:(content::WebContents*)contents;
 - (void)pageStartedNavigation:(content::NavigationHandle*)handle;
+- (void)pageReadyToCommit:(content::NavigationHandle*)handle;
+- (void)beginHandover;
+- (void)endHandover;
 - (void)pageFinishedNavigation:(content::NavigationHandle*)handle;
 - (void)pageLoadingChanged;
 - (void)pageProgress:(double)progress;
@@ -215,6 +291,7 @@ extern "C" int LanEngineMain(int argc, const char** argv);
 - (void)pageMediaSession:(LanMediaSessionState)state controllable:(BOOL)controllable;
 - (void)pageFocused;
 - (void)pageDestroyed;
+- (void)pagePrimaryPageChanged;
 - (void)pageBackgroundColor;
 - (void)applyPageCanvasTo:(content::RenderWidgetHostView*)view;
 - (void)applyCanvasBaseTo:(content::WebContents*)contents;
@@ -265,18 +342,62 @@ std::string UTF8(NSString* s) {
   return s ? base::SysNSStringToUTF8(s) : std::string();
 }
 
+NSString* EvaluateResultJSON(bool has_value, const base::Value& value) {
+  base::DictValue result;
+  if (!has_value) {
+    result.Set("type", "undefined");
+  } else {
+    switch (value.type()) {
+      case base::Value::Type::NONE:
+        result.Set("type", "object");
+        result.Set("subtype", "null");
+        result.Set("value", base::Value());
+        break;
+      case base::Value::Type::BOOLEAN:
+        result.Set("type", "boolean");
+        result.Set("value", value.GetBool());
+        break;
+      case base::Value::Type::INTEGER:
+        result.Set("type", "number");
+        result.Set("value", value.GetInt());
+        break;
+      case base::Value::Type::DOUBLE:
+        result.Set("type", "number");
+        result.Set("value", value.GetDouble());
+        break;
+      case base::Value::Type::STRING:
+        result.Set("type", "string");
+        result.Set("value", value.GetString());
+        break;
+      case base::Value::Type::DICT:
+      case base::Value::Type::LIST:
+        result.Set("type", "object");
+        result.Set("value", value.Clone());
+        break;
+      case base::Value::Type::BINARY:
+        result.Set("type", "undefined");
+        break;
+    }
+  }
+  base::DictValue envelope;
+  envelope.Set("result", std::move(result));
+  std::string text;
+  base::JSONWriter::Write(envelope, &text);
+  return base::SysUTF8ToNSString(text);
+}
+
 // Start-up, as initialize… left it for runMessageLoop.
 NSString* g_cache_path = nil;
 NSString* g_log_path = nil;
 NSString* g_locale = nil;
+// The command line Chromium gets, when Lan leaves some of its own out (ChromiumArguments, +setArguments:).
+NSArray<NSString*>* g_arguments = nil;
 // Features Lan turns on for the Mac it runs on (ChromiumStartFeatures, +setEnabledFeatures:).
 NSArray<NSString*>* g_start_features = nil;
 BOOL g_mock_keychain = NO;
 NSArray<NSString*>* g_extension_paths = nil;
-// Page.addScriptToEvaluateOnNewDocument params every page gets once it exists (setDocumentStartScript:…).
-NSArray<NSString*>* g_document_start_params = nil;
-// Which setDocumentStartScript: call the params are from: a page drops what an older one installed (#845).
-NSUInteger g_document_start_generation = 0;
+// setDocumentStartScript:'s isolated script, for the extension pages shown in tabs (pagePrimaryPageChanged).
+NSString* g_isolated_start_script = nil;
 NSString* g_extension_profiles = nil;
 bool g_ready = false;
 lan::QuitState g_quit;
@@ -290,13 +411,20 @@ ScopedKeepAlive* g_keep_alive = nullptr;
 // The app's handlers (LanEngine.h says what each is for).
 LanBrowser* _Nullable (^g_extension_tab_handler)(NSString*, NSString* _Nullable, BOOL, LanBrowser* _Nullable) = nil;
 void (^g_stray_page_handler)(NSString*, NSString* _Nullable) = nil;
+void (^g_tab_group_handler)(NSString*, NSString*, NSInteger, NSArray<LanBrowser*>*) = nil;
 void (^g_process_event_handler)(NSString*, NSString*, NSString* _Nullable) = nil;
+void (^g_page_ended_handler)(LanBrowser*, NSString*, NSInteger) = nil;
 void (^g_view_source_handler)(LanBrowser*, NSString*) = nil;
 void (^g_relaunch_handler)(NSArray<NSString*>*) = nil;
+void (^g_remote_debugging_handler)(void (^)(BOOL)) = nil;
 NSString* _Nullable (^g_image_search_title)(NSString*) = nil;
+NSString* _Nullable (^g_selection_translate_title)(NSString*, BOOL, BOOL, BOOL) = nil;
 // The "Open Link in New Tab" item: its title and whether its tab opens behind (LinkMenu, GitHub #276).
 NSString* g_link_menu_title = @"Open Link in New Tab";
 BOOL g_link_menu_background = YES;
+NSString* g_split_view_title = @"Open Link in Split View";
+NSString* g_little_window_title = @"Open Link in Little Window";
+NSString* g_capture_image_title = @"Capture Image…";
 // A test's command for the next page menu, run instead of showing it (-1: none).
 int g_next_page_menu_command = -1;
 
@@ -305,7 +433,9 @@ constexpr int kMenuOpenLinkNewTab = lan::kLanMenuFirst;
 constexpr int kMenuOpenLinkSplitView = lan::kLanMenuFirst + 1;
 constexpr int kMenuOpenLinkLittleWindow = lan::kLanMenuFirst + 2;
 constexpr int kMenuCaptureImage = lan::kLanMenuFirst + 3;
-void (^g_download_destination_handler)(NSString* _Nullable, NSString*, void (^)(NSString* _Nullable)) = nil;
+constexpr int kMenuTranslateSelection = lan::kLanMenuFirst + 4;
+// The app's answer where a download goes; `save_as` when the page's menu asked a place for it (#2321).
+void (^g_download_destination_handler)(NSString* _Nullable, NSString*, BOOL save_as, void (^)(NSString* _Nullable)) = nil;
 // Chrome windows an extension opened as popups (windows.create type popup), which stay Chrome's.
 NSHashTable<NSWindow*>* g_extension_windows = nil;
 // Set while the bridge makes one of its own hidden Browsers.
@@ -329,15 +459,114 @@ std::map<content::WebContents*, base::WeakPtr<content::WebContents>>& OpenedFrom
   return *sources;
 }
 
+// A link clicked in a page, or picked in its menu, whose page the app opens itself: a Peek, a Little Window, a split pane,
+// a tab. The app loads the address afresh, as if typed, so its page had nothing of the link that opened it. What
+// Chromium's own new tab would have had waits here for that load (loadURL:), which the app makes during the delegate's
+// answer or just after it; a spare page or the filter lists' wait loads it a moment later.
+//  - `activates`: Chromium counts a page a click on a link of the same site opened as activated by that click, as a
+//    ⌘-clicked tab is, so its video may start with sound (GitHub #2103: YouTube's watch page stayed paused in a Peek).
+//  - `source`, `frame` and `referrer`: the page and the frame the link is in. Chromium keeps visited links apart by
+//    link, page and frame, so without them the link never turned the visited colour (GitHub #2609, Hacker News).
+struct OpenedLink {
+  GURL url;
+  base::TimeTicks at;
+  bool activates = false;
+  base::WeakPtr<content::WebContents> source;
+  std::optional<url::Origin> frame;
+  content::Referrer referrer;
+};
+
+OpenedLink& PendingLink() {
+  static base::NoDestructor<OpenedLink> link;
+  return *link;
+}
+
+// NavigationRequest's ShouldPropagateUserActivation: a click carries over from a page to the same host or the same
+// site, over http(s) only.
+bool ClickCarriesOver(const url::Origin& from, const GURL& to) {
+  if ((from.scheme() != "http" && from.scheme() != "https") || !to.SchemeIsHTTPOrHTTPS()) {
+    return false;
+  }
+  if (from.host() == to.host()) {
+    return true;
+  }
+  using net::registry_controlled_domains::GetDomainAndRegistry;
+  using net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES;
+  std::string from_site = GetDomainAndRegistry(from, INCLUDE_PRIVATE_REGISTRIES);
+  return !from_site.empty() && from_site == GetDomainAndRegistry(to, INCLUDE_PRIVATE_REGISTRIES);
+}
+
+// Before the app is asked to open `url`, a link in `source`'s page: what the link gives the page waits for its load.
+void NoteLink(content::WebContents* source,
+              const GURL& url,
+              bool click,
+              const std::optional<url::Origin>& frame,
+              const content::Referrer& referrer) {
+  OpenedLink link;
+  link.url = url;
+  link.at = base::TimeTicks::Now();
+  link.activates = click && ClickCarriesOver(source->GetPrimaryMainFrame()->GetLastCommittedOrigin(), url);
+  link.source = source->GetWeakPtr();
+  link.frame = frame;
+  link.referrer = referrer;
+  PendingLink() = std::move(link);
+}
+
+// The load of `params.url` a link waits for, once, within a few seconds of the click: it goes as the link's own would.
+void TakeLink(content::WebContents* contents, content::NavigationController::LoadURLParams& params) {
+  if (!PendingLink().url.is_valid() || PendingLink().url != params.url) {
+    return;
+  }
+  OpenedLink link = std::exchange(PendingLink(), OpenedLink());
+  if (base::TimeTicks::Now() - link.at >= base::Seconds(5)) {
+    return;
+  }
+  if (link.activates) {
+    params.has_user_gesture = true;
+    params.was_activated = blink::mojom::WasActivatedOption::kYes;
+  }
+  // A page of another profile (Open Link in Incognito Window) learns nothing of the page it came from, as in Chrome.
+  content::WebContents* source = link.source.get();
+  if (!source || source->GetBrowserContext() != contents->GetBrowserContext() || !params.url.SchemeIsHTTPOrHTTPS()) {
+    return;
+  }
+  params.transition_type = ui::PAGE_TRANSITION_LINK;
+  params.initiator_origin = link.frame;
+  params.referrer = link.referrer;
+  // The page the link is in, for the visit's key: Chrome's history hears of it from a new tab Chrome opens.
+  HistoryTabHelper* history = HistoryTabHelper::FromWebContents(source);
+  if (history && source != contents && contents->GetController().IsInitialNavigation()) {
+    static_cast<content::WebContentsObserver*>(history)->DidOpenRequestedURL(
+        contents, source->GetPrimaryMainFrame(), params.url, link.referrer, WindowOpenDisposition::kNewForegroundTab,
+        ui::PAGE_TRANSITION_LINK, /*started_from_context_menu=*/false, /*renderer_initiated=*/true);
+  }
+}
+
+// The link a page Chromium just made is for (DidOpenRequestedURL): the frame it is in and its referrer, which
+// AddNewContents no longer has when it asks LinkOpen.
+OpenedLink& MadeForLink() {
+  static base::NoDestructor<OpenedLink> link;
+  return *link;
+}
+
+void NoteMadeForLink(const GURL& url, content::RenderFrameHost* frame, const content::Referrer& referrer) {
+  OpenedLink link;
+  link.url = url;
+  link.frame = frame->GetLastCommittedOrigin();
+  link.referrer = referrer;
+  MadeForLink() = std::move(link);
+}
+
 // Every LanBrowser that has a page, by its page.
 std::map<content::WebContents*, LanBrowser* __weak>& PagesByContents() {
   static auto* pages = new std::map<content::WebContents*, LanBrowser* __weak>();
   return *pages;
 }
-// Tie the PagesByContents entry to the page. A favorite's preview releases its LanBrowser and observer as soon
-// as it closes the hidden page. Chrome deletes the page on the next turn. Relying on -pageDestroyed left a stale
-// entry that +setWebsiteAppearance: read when the user changed View ▸ Appearance in 0.1.56 and 0.1.57.
-// See website-appearance-after-hidden-page.scenario.
+// A page's entry in PagesByContents goes with the page itself. -pageDestroyed alone left it behind when the app let
+// the LanBrowser go before Chrome deleted the page, as a favorite's preview does with its hidden page (close, then
+// nil, and -close deletes on the next turn): its observer went with it, and the next walk over every page
+// (+setWebsiteAppearance:, View ▸ Appearance) read the deleted page (0.1.56/0.1.57 crash reports,
+// crash-website-appearance-closed-page).
 const char kPageEntry = 0;
 class PageEntry : public base::SupportsUserData::Data {
  public:
@@ -369,6 +598,32 @@ std::string BoostTint(content::WebContents* contents) {
   return page ? [page boostTintForPrefs] : std::string();
 }
 
+// Engine-level Adaptive Dark Mode (Safari 27.3 design; lan_engine_hooks.h): decides per WebContents
+// whether Blink's paint-time DarkModeFilter should darken the page.
+lan::adaptive_dark::Policy& CurrentAdaptiveDarkPolicy() {
+  static base::NoDestructor<lan::adaptive_dark::Policy> policy;
+  return *policy;
+}
+
+const GURL& AdaptiveDarkPageUrl(content::WebContents* contents) {
+  const GURL& committed = contents->GetLastCommittedURL();
+  return committed.is_valid() ? committed : contents->GetVisibleURL();
+}
+
+bool AdaptsWebContents(content::WebContents* contents) {
+  if (!contents) {
+    return false;
+  }
+  const GURL& url = AdaptiveDarkPageUrl(contents);
+  return lan::adaptive_dark::Adapts(CurrentAdaptiveDarkPolicy(), url.scheme(), url.host());
+}
+
+// What the page's force-dark preference holds (lan-adaptive-dark-mode.patch): Lan's plan, or chrome://flags'
+// "Auto Dark Mode for Web Contents" (#enable-force-dark), which darkens every page as in Chrome (#1831).
+bool ForcesDarkWebContents(content::WebContents* contents) {
+  return AdaptsWebContents(contents) || base::FeatureList::IsEnabled(blink::features::kForceWebContentsDarkMode);
+}
+
 // A page Lan is closing (-[LanBrowser close]): its "Leave site?" is answered Leave without showing (#705).
 const char kClosingWithoutAsking = 0;
 bool ClosingWithoutAsking(content::WebContents* contents) {
@@ -382,19 +637,28 @@ void Later(base::OnceClosure task) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, std::move(task));
 }
 
-// The page observer reports Picture in Picture changes, so the script's send callback is a no-op.
+// Lan's Picture in Picture script. `x`/`y` (view DIPs, -1 for none) pick the video under a context-menu click;
+// otherwise the playing, largest video wins. Automatic requests (leaving the tab) take only an audible, playing
+// video of some size: muted ones are hover previews (YouTube's thumbnails play muted on hover) or GIF-like loops.
+// A video its page made with disablePictureInPicture is taken too, as in Arc (#2320): Chromium refuses a request for
+// one, so the flag comes off for the request and goes back on when the video is home or the page refuses
+// (PictureInPictureRequest in LanCore does the same for a video in the page itself).
+// Chrome reports what happens through the page observer, so its `send` is a no-op.
 NSString* PictureInPictureScript(BOOL automatic, int x, int y) {
     return [NSString stringWithFormat:
         @"(function(send){var auto=%d,x=%d,y=%d;try{"
         "if(document.pictureInPictureElement){if(!auto){document.exitPictureInPicture().catch(function(){});}return;}"
         "var area=function(v){var r=v.getBoundingClientRect();return r.width*r.height;};"
-        "var c=Array.prototype.slice.call(document.querySelectorAll('video')).filter(function(v){return !v.disablePictureInPicture&&v.readyState>=1&&v.videoWidth>0;});"
+        "var c=Array.prototype.slice.call(document.querySelectorAll('video')).filter(function(v){return v.readyState>=1&&v.videoWidth>0;});"
         "if(auto){c=c.filter(function(v){return !v.paused&&!v.ended&&!v.muted&&v.volume>0&&area(v)>=20000;});}"
         "if(!c.length){send('pip:none');return;}"
         "var v=null;"
         "if(x>=0){v=c.filter(function(e){var r=e.getBoundingClientRect();return x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom;}).sort(function(a,b){return area(a)-area(b);})[0]||null;}"
         "if(!v){c.sort(function(a,b){return ((b.paused?0:1)-(a.paused?0:1))||(area(b)-area(a));});v=c[0];}"
-        "var go=function(){v.requestPictureInPicture().then(function(){send('pip:ok');}).catch(function(e){send('pip:err '+e.name+': '+e.message);});};"
+        "var go=function(){var out=v.disablePictureInPicture,back=function(){v.disablePictureInPicture=true;};"
+        "if(out){v.disablePictureInPicture=false;v.addEventListener('leavepictureinpicture',back,{once:true});}"
+        "v.requestPictureInPicture().then(function(){send('pip:ok');}).catch(function(e){"
+        "if(out){v.removeEventListener('leavepictureinpicture',back);back();}send('pip:err '+e.name+': '+e.message);});};"
         "send('pip:want');"
         "var n=0;var t=setInterval(function(){if((navigator.userActivation&&navigator.userActivation.isActive)||++n>20){clearInterval(t);go();}},50);"
         "}catch(e){send('pip:err '+e);}})", automatic ? 1 : 0, x, y];
@@ -432,6 +696,16 @@ NSString* Hex(std::optional<SkColor> color) {
     return @"";
   }
   return [NSString stringWithFormat:@"#%02X%02X%02X", SkColorGetR(*color), SkColorGetG(*color), SkColorGetB(*color)];
+}
+
+// "#RRGGBB" (LanBrowser.handoverColor), or nothing.
+std::optional<SkColor> ColorFromHex(NSString* hex) {
+  unsigned rgb = 0;
+  if (hex.length != 7 || [hex characterAtIndex:0] != '#' ||
+      ![[NSScanner scannerWithString:[hex substringFromIndex:1]] scanHexInt:&rgb]) {
+    return std::nullopt;
+  }
+  return SkColorSetRGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
 }
 
 // A page of Lan's tells its LanBrowser what happens to it: the page itself, its favicon and its find results.
@@ -492,11 +766,12 @@ class PageObserver : public content::WebContentsObserver,
     if (new_contents != web_contents()) {
       OpenedURLs()[new_contents] = url;
       OpenedFrom()[new_contents] = web_contents()->GetWeakPtr();
+      NoteMadeForLink(url, source, referrer);
     }
   }
   // Chromium calls this for a Document Picture in Picture window too (documentPictureInPicture.requestWindow): a
-  // page of the site's own, with its own player controls. Lan's Picture in Picture is the video's, as CEF reported
-  // it, so only a video counts; its controls over a document window doubled the site's (GitHub #460).
+  // page of the site's own, with its own player controls. Lan's Picture in Picture is the video's, so only a
+  // video counts; its controls over a document window doubled the site's (GitHub #460).
   void MediaPictureInPictureChanged(bool) override {
     [owner_ pagePictureInPicture:web_contents()->HasPictureInPictureVideo()];
   }
@@ -507,8 +782,8 @@ class PageObserver : public content::WebContentsObserver,
     [owner_ applyCanvasBaseTo:web_contents()];
     const char* what = "unknown";
     switch (status) {
-      // Chromium can stop a renderer after a tab discard (Lan's tab sleep or chrome.tabs.discard, #811)
-      // or after the last frame goes away. Record these as normal exits in lan.log.
+      // A process Chromium ended itself: a discard (Lan's tab sleep, or an extension's chrome.tabs.discard, #811),
+      // or the page's last frame gone. Said in words, so lan.log tells it from a crash.
       case base::TERMINATION_STATUS_NORMAL_TERMINATION:
         what = "normal exit";
         break;
@@ -531,6 +806,10 @@ class PageObserver : public content::WebContentsObserver,
         break;
     }
     [owner_ pageProcessEvent:@"terminated" detail:@(what) url:GURL()];
+    // Held for the call: owner_ is weak, and a tab can be closing as its process ends.
+    if (LanBrowser* owner = owner_; owner && g_page_ended_handler && !browser_shutdown::HasShutdownStarted()) {
+      g_page_ended_handler(owner, @(what), web_contents()->GetCrashedErrorCode());
+    }
   }
   void OnRendererUnresponsive(content::RenderProcessHost* host) override {
     [owner_ pageProcessEvent:@"unresponsive" detail:@"" url:GURL()];
@@ -565,7 +844,12 @@ class PageObserver : public content::WebContentsObserver,
       [owner_ applyPageCanvasTo:new_host->GetView()];
     }
   }
-  void RenderViewReady() override { [owner_ applyPageCanvasTo:web_contents()->GetRenderWidgetHostView()]; }
+  void RenderViewReady() override {
+    [owner_ applyPageCanvasTo:web_contents()->GetRenderWidgetHostView()];
+    if (LanBrowser* owner = owner_; owner && g_page_ended_handler) {
+      g_page_ended_handler(owner, @"", 0);
+    }
+  }
 
   void DidStartNavigation(content::NavigationHandle* handle) override {
     WatchInfoBars();
@@ -574,11 +858,17 @@ class PageObserver : public content::WebContentsObserver,
       [owner_ pageStartedNavigation:handle];
     }
   }
+  void ReadyToCommitNavigation(content::NavigationHandle* handle) override {
+    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
+      [owner_ pageReadyToCommit:handle];
+    }
+  }
   void DidFinishNavigation(content::NavigationHandle* handle) override {
     if (handle->IsInPrimaryMainFrame()) {
       [owner_ pageFinishedNavigation:handle];
     }
   }
+  void PrimaryPageChanged(content::Page& page) override { [owner_ pagePrimaryPageChanged]; }
   void DidStartLoading() override { [owner_ pageLoadingChanged]; }
   void DidFirstVisuallyNonEmptyPaint() override { [owner_ pageFirstPaint]; }
   void DidStopLoading() override { [owner_ pageLoadingChanged]; }
@@ -655,14 +945,14 @@ class PageObserver : public content::WebContentsObserver,
 // would go to a window with nothing in it). Chrome still anchors bubbles to it (an extension's popup), which Lan's
 // app finds as a child of a page window (ExtensionPopupCandidate) and frames under its own button.
 // The windows MakeHostWindow made, and the unseen stray windows (StrayWindows); Chrome's window class answers NO for
-// them (swapped once, as Lan's app does for CEF's page windows in EmbeddedPages: the window's own class may be a KVO
+// them (swapped once, as Lan's app does for page windows in EmbeddedPages: the window's own class may be a KVO
 // subclass, so it isn't replaced).
 NSHashTable<NSWindow*>* g_host_windows = nil;
 
-// Where and how pages and Chrome's windows for them came on screen: lan://debug?pageWindows= (#354), as the CEF
-// bridge counts them. On the engine a page is a view in a Lan window, and Chrome's only windows for pages are a
-// profile's hidden window and a page's DevTools window: a window shown on a display brings that display to a
-// desktop, so they start on the Lan window in use (g_page_window_start), without macOS's animation.
+// Where and how pages and Chrome's windows for them came on screen: lan://debug?pageWindows= (#354). On the engine a
+// page is a view in a Lan window, and Chrome's only windows for pages are a profile's hidden window and a page's
+// DevTools window: a window shown on a display brings that display to a desktop, so they start on the Lan window in
+// use (g_page_window_start), without macOS's animation.
 NSInteger g_page_windows_shown = 0;
 NSInteger g_page_windows_away = 0;
 NSInteger g_page_windows_animated = 0;
@@ -679,8 +969,8 @@ BOOL FullScreenWindowOnActiveSpace(NSWindow* except) {
 }
 
 // An extension's own window (Bitwarden's vault unlock prompt, chrome.windows.create) that opens over a full-screen
-// Lan joins that Space as a full-screen auxiliary, as the CEF bridge's did: as an ordinary window it opened on a
-// desktop and macOS switched there. Only over a full-screen Lan: an auxiliary window can't go full screen itself.
+// Lan joins that Space as a full-screen auxiliary: as an ordinary window it opened on a desktop and macOS switched
+// there. Only over a full-screen Lan: an auxiliary window can't go full screen itself.
 void JoinFullScreenSpace(NSWindow* window) {
   NSWindowCollectionBehavior behavior = window.collectionBehavior;
   behavior &= ~(NSWindowCollectionBehaviorPrimary | NSWindowCollectionBehaviorFullScreenPrimary |
@@ -779,9 +1069,20 @@ void CountChromeWindowsShown() {
   }
 }
 
+// NativeWidgetMacNSWindow's switch for acting as a non-activating panel (Widget::SetActivationIndependence).
+}  // namespace
+
+@protocol LanActivationIndependentWindow
+- (void)setActivationIndependence:(BOOL)independence;
+@end
+
+namespace {
+
 // A Chrome window nobody sees never becomes key or main: keys would go to a window with nothing in it on screen.
 // Nor is it a row of the Window menu, which the Dock icon's menu lists too: it stays ordered in at alpha 0, titled
 // after its active page, and one browser window showed there twice (scenario dock-menu-windows).
+// Activation independence stops Chromium's SetVisibilityState(kShowAndActivateWindow) from calling
+// [NSApp activateIgnoringOtherApps:YES] when a background or windowless page triggers window.open / target=_blank.
 void NeverKeyOrMain(NSWindow* window) {
   if (!window) {
     return;
@@ -809,6 +1110,10 @@ void NeverKeyOrMain(NSWindow* window) {
   }
   [g_host_windows addObject:window];
   window.excludedFromWindowsMenu = YES;
+  if ([window respondsToSelector:@selector(setActivationIndependence:)]) {
+    [(id<LanActivationIndependentWindow>)window setActivationIndependence:YES];
+    window.canHide = YES;
+  }
 }
 
 void MakeHostWindow(NSWindow* window) {
@@ -824,10 +1129,70 @@ void MakeHostWindow(NSWindow* window) {
   NeverKeyOrMain(window);
 }
 
-// The DevTools frontend of a page of Lan's: the panel it shows, on load and on every switch, so ⌥⌘J and Network
-// tell a switch from a close (GitHub #138), as the CEF bridge's frontend hooks report it. And when the element
-// picker lets go (an element picked on the page, or Esc), the frontend asks for the keys: the click that picked
-// left them with the page, and the arrows and DevTools' shortcuts are for the element just picked.
+void StopWindowDrawing(NSWindow* window) {
+  views::Widget* widget = window ? views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window)) : nullptr;
+  if (ui::Compositor* compositor = widget ? widget->GetCompositor() : nullptr) {
+    compositor->SetVisible(false);
+  }
+}
+
+// Chrome's bubbles over a page (Google's "Continue as" sign-in, Save password, a site's prompt) have the hidden host
+// window as their parent. On the Mac Chrome draws a bubble's buttons disabled while neither the bubble nor its parent
+// is active, and the host never is (NeverKeyOrMain): Google's blue "Continue as" button had grey text (GitHub #1595).
+// The host paints as active while the Lan window it rides along with (PageHost::FollowWindow) is key or main in the
+// active app, as Chrome's own window would be; behind another app the bubble's buttons go grey again, as Chrome's do.
+bool HostShouldPaintAsActive(NSWindow* host) {
+  NSWindow* lan = host.parentWindow;
+  return lan && NSApp.isActive && (lan.isKeyWindow || lan.isMainWindow);
+}
+
+std::vector<std::pair<NSWindow* __weak, std::unique_ptr<views::Widget::PaintAsActiveLock>>>& HostPaintLocks() {
+  static auto* locks =
+      new std::vector<std::pair<NSWindow* __weak, std::unique_ptr<views::Widget::PaintAsActiveLock>>>();
+  return *locks;
+}
+
+void UpdateHostsPaintAsActive() {
+  auto& locks = HostPaintLocks();
+  std::erase_if(locks, [](const auto& entry) {
+    NSWindow* host = entry.first;
+    return !host || !HostShouldPaintAsActive(host);
+  });
+  for (NSWindow* host in g_host_windows) {
+    if (!HostShouldPaintAsActive(host) ||
+        std::any_of(locks.begin(), locks.end(), [host](const auto& entry) { return entry.first == host; })) {
+      continue;
+    }
+    if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(host))) {
+      locks.emplace_back(host, widget->LockPaintAsActive());
+    }
+  }
+}
+
+void WatchKeyWindowsForHosts() {
+  static bool watching = false;
+  if (watching) {
+    return;
+  }
+  watching = true;
+  for (NSNotificationName name in @[
+         NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowDidBecomeMainNotification,
+         NSWindowDidResignMainNotification, NSApplicationDidBecomeActiveNotification,
+         NSApplicationDidResignActiveNotification
+       ]) {
+    [NSNotificationCenter.defaultCenter addObserverForName:name
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification*) {
+                                                  UpdateHostsPaintAsActive();
+                                                }];
+  }
+}
+
+// The DevTools frontend of a page of Lan's: the panel it shows, on load and on every switch, so ⌥⌘J and Network tell
+// a switch from a close (GitHub #138). And when the element picker lets go (an element picked on the page, or Esc),
+// the frontend asks for the keys: the click that picked left them with the page, and the arrows and DevTools'
+// shortcuts are for the element just picked.
 const char kDevToolsPanelScript[] =
     "(function(){if(window.__lanPanel)return;window.__lanPanel=1;"
     "function find(root,sel){var r=root.querySelector(sel);if(r)return r;var all=root.querySelectorAll('*');"
@@ -843,12 +1208,12 @@ const char kDevToolsPanelScript[] =
     "r.getAction('elements.toggle-element-search').addEventListener('Toggled',function(e){"
     "if(!e.data)console.log('__lan_devtools_keys');});});}})();";
 
-// The frontend is docked in Lan's card. Chrome's DevTools window
-// is never shown and stays undocked (patches/lan-devtools.patch), while the frontend loads with can_dock=true, so
-// it draws the page's place, its splitter, its close button and its dock menu. Its embedder calls for docking come
-// back here as console messages instead of going to Chrome: setIsDocked (acknowledged at once; Lan lays the window
-// out), setInspectedPageBounds (where Lan puts the page), closeWindow (the close button) and bringToFront (the
-// frontend asks for the keys: Chrome would activate its never-shown window).
+// The frontend docked in Lan's card: Chrome's DevTools window is never shown and stays undocked
+// (patches/lan-devtools.patch), while the frontend loads with can_dock=true, so it draws the page's place, its
+// splitter, its close button and its dock menu. Its embedder calls for docking come back here as console messages
+// instead of going to Chrome: setIsDocked (acknowledged at once; Lan lays the window out), setInspectedPageBounds
+// (where Lan puts the page), closeWindow (the close button) and bringToFront (the frontend asks for the keys: Chrome
+// would activate its never-shown window).
 const char kDevToolsDockScript[] =
     "(function(){var h=window.InspectorFrontendHost;if(!h||h.__lanDock)return;h.__lanDock=1;"
     "if(!/[?&]can_dock=true/.test(location.search))return;"
@@ -930,18 +1295,26 @@ class DevToolsFrontendObserver : public content::WebContentsObserver {
 // page's popup or link opened in a new tab, which becomes a Lan tab through the opener's delegate.
 class PageHost : public TabStripModelObserver {
  public:
-  explicit PageHost(BrowserWindowInterface* browser) : browser_(browser) {
-    // The blank page: the Browser stays open with no page of Lan's in it. Never navigated, so it has no renderer
-    // process; about:blank took one of its own for as long as Lan ran.
-    std::unique_ptr<content::WebContents> blank =
-        content::WebContents::Create(content::WebContents::CreateParams(browser->GetProfile()));
-    placeholder_ = blank->GetWeakPtr();
-    // Not a tab to extensions (chrome.tabs.query, chrome.windows.getAll), as a spare page isn't.
-    placeholder_->SetUserData(content::LanSparePageKey(), std::make_unique<base::SupportsUserData::Data>());
-    browser->GetTabStripModel()->AppendWebContents(std::move(blank), /*foreground=*/true);
+  // `own_window`: a window an extension opened with windows.create on a page (StrayWindows::TakePages), which hosts
+  // its own pages from then on. It gets no blank page, so it closes with its last page, as Chrome's window does
+  // with its last tab (GitHub #1269).
+  explicit PageHost(BrowserWindowInterface* browser, bool own_window = false) : browser_(browser) {
+    if (!own_window) {
+      // The blank page: the Browser stays open with no page of Lan's in it. Never navigated, so it has no renderer
+      // process; about:blank took one of its own for as long as Lan ran.
+      content::WebContents::CreateParams blank_params(browser->GetProfile());
+      blank_params.initially_hidden = true;
+      blank_params.desired_renderer_state = content::WebContents::CreateParams::kNoRendererProcess;
+      std::unique_ptr<content::WebContents> blank = content::WebContents::Create(blank_params);
+      placeholder_ = blank->GetWeakPtr();
+      // Not a tab to extensions (chrome.tabs.query, chrome.windows.getAll), as a spare page isn't.
+      placeholder_->SetUserData(content::LanSparePageKey(), std::make_unique<base::SupportsUserData::Data>());
+      browser->GetTabStripModel()->AppendWebContents(std::move(blank), /*foreground=*/true);
+    }
     browser->GetTabStripModel()->AddObserver(this);
     MakeHostWindow(window());
     StopDrawing();
+    WatchKeyWindowsForHosts();
   }
 
   // The window is never seen, but on screen (a bubble Chrome anchors to it, an extension's popup, only shows over a
@@ -949,13 +1322,7 @@ class PageHost : public TabStripModelObserver {
   // idle: 95 wakeups a second against CEF's 46-50; 41 without, docs/speed.md). Chrome's macOS widgets set their
   // compositor's visibility only with the NotifyCompositorOf* features, off, so it stays hidden. The bubbles are
   // windows with compositors of their own.
-  void StopDrawing() {
-    NSWindow* hidden = window();
-    views::Widget* widget = hidden ? views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(hidden)) : nullptr;
-    if (ui::Compositor* compositor = widget ? widget->GetCompositor() : nullptr) {
-      compositor->SetVisible(false);
-    }
-  }
+  void StopDrawing() { StopWindowDrawing(window()); }
 
   BrowserWindowInterface* browser() { return browser_; }
 
@@ -974,6 +1341,7 @@ class PageHost : public TabStripModelObserver {
     [hidden setFrame:lan.frame display:NO];
     [lan addChildWindow:hidden ordered:NSWindowAbove];
     StopDrawing();
+    UpdateHostsPaintAsActive();
   }
 
   // Makes the blank page the active one, so a popup that opened in front leaves Chrome's window before Lan
@@ -1017,9 +1385,152 @@ class PageHost : public TabStripModelObserver {
     }
   }
 
+  // A tab group in this Browser changed. Chrome's own group UI is never seen here, so an extension changed it
+  // (chrome.tabs.group, chrome.tabGroups.update, chrome.tabs.ungroup), or the app did (+editTabGroup:…). The app hears
+  // of each group once the change is done (SendGroups): TabStripModel tells observers of some steps while a group's
+  // tabs are still moving.
+  void TabGroupedStateChanged(TabStripModel* model,
+                              std::optional<tab_groups::TabGroupId> old_group,
+                              std::optional<tab_groups::TabGroupId> new_group,
+                              tabs::TabInterface* tab,
+                              int index) override {
+    if (old_group) {
+      QueueGroup(*old_group);
+    }
+    if (new_group) {
+      QueueGroup(*new_group);
+    }
+  }
+
+  void OnTabGroupChanged(const TabGroupChange& change) override {
+    if (change.type != TabGroupChange::kEditorOpened && change.type != TabGroupChange::kMoved) {
+      QueueGroup(change.group);
+    }
+  }
+
+  // An ephemeral group (Chrome's focus mode), which the app doesn't hear of, became a regular one.
+  void OnTabGroupPromoted(const tab_groups::TabGroupId& group) override { QueueGroup(group); }
+
+  // Whether the group is in this host's Browser (GroupMakers).
+  bool Holds(const tab_groups::TabGroupId& group) const {
+    TabGroupModel* groups = browser_ ? browser_->GetTabStripModel()->group_model() : nullptr;
+    return groups && groups->ContainsTabGroup(group);
+  }
+
+  // The person changed a group this host holds in Lan's sidebar (+editTabGroup:title:color:addingPages:removingPages:):
+  // its title and colour (nil keeps one), then the pages that join it, then those that leave it, so a group that swaps
+  // all its pages stays open. Its pages afterwards. The tab strip tells its observers of each step, as for an
+  // extension's own change, so extensions hear of it (chrome.tabGroups.onUpdated and onRemoved, chrome.tabs.onUpdated).
+  NSArray<LanBrowser*>* EditGroup(const tab_groups::TabGroupId& group,
+                                  NSString* title,
+                                  NSNumber* color,
+                                  NSArray<LanBrowser*>* adding,
+                                  NSArray<LanBrowser*>* removing) {
+    TabStripModel* model = browser_->GetTabStripModel();
+    const tab_groups::TabGroupVisualData before = *model->group_model()->GetTabGroup(group)->visual_data();
+    // Whether the group is closed is no part of the edit and stays. A colour Chrome doesn't know comes out grey.
+    const tab_groups::TabGroupVisualData after(title ? base::SysNSStringToUTF16(title) : before.title(),
+                                               color ? color.unsignedIntValue : static_cast<uint32_t>(before.color()),
+                                               before.is_collapsed());
+    if (after != before) {
+      model->ChangeTabGroupVisuals(group, after);
+    }
+    // AddToExistingGroup reads the first index, so it never gets an empty list.
+    if (std::vector<int> joining = IndicesOf(adding, group, /*in_group=*/false); !joining.empty()) {
+      model->AddToExistingGroup(joining, group, /*add_to_end=*/true);
+    }
+    // Looked up only now: the pages that joined moved the others.
+    if (std::vector<int> leaving = IndicesOf(removing, group, /*in_group=*/true); !leaving.empty()) {
+      model->RemoveFromGroup(leaving);
+    }
+    return PagesIn(group);
+  }
+
   void OnTabStripModelDestroyed(TabStripModel* model) override;
 
+  // A page that was in the window before it became a host: a Lan tab, as an extension's tabs.create page is.
+  void AdoptOwnPage(content::WebContents* page, bool background) {
+    Adopt(page->GetWeakPtr(), base::WeakPtr<content::WebContents>(), base::WeakPtr<content::WebContents>(), background);
+  }
+
  private:
+  // The group's pages of Lan's, in the tab strip's order; none when it closed or holds no page of Lan's.
+  NSArray<LanBrowser*>* PagesIn(const tab_groups::TabGroupId& group) {
+    TabStripModel* model = browser_->GetTabStripModel();
+    NSMutableArray<LanBrowser*>* pages = [NSMutableArray array];
+    for (int i = 0; i < model->count(); ++i) {
+      if (model->GetTabGroupForTab(i) == group) {
+        if (LanBrowser* page = BrowserFor(model->GetWebContentsAt(i))) {
+          [pages addObject:page];
+        }
+      }
+    }
+    return pages;
+  }
+
+  // Where those of `pages` that are in the group (or, with `in_group` false, aren't) are in this host's tab strip:
+  // sorted and each once, as TabStripModel wants them. A page in another host's tab strip has no place here.
+  std::vector<int> IndicesOf(NSArray<LanBrowser*>* pages, const tab_groups::TabGroupId& group, bool in_group) {
+    TabStripModel* model = browser_->GetTabStripModel();
+    std::vector<int> indices;
+    for (int i = 0; i < model->count(); ++i) {
+      LanBrowser* page = BrowserFor(model->GetWebContentsAt(i));
+      if (page && (model->GetTabGroupForTab(i) == group) == in_group && [pages containsObject:page]) {
+        indices.push_back(i);
+      }
+    }
+    return indices;
+  }
+
+  void QueueGroup(const tab_groups::TabGroupId& group) {
+    if (!g_tab_group_handler) {
+      return;
+    }
+    if (changed_groups_.empty()) {
+      Later(base::BindOnce(&PageHost::SendGroups, base::Unretained(this)));
+    }
+    changed_groups_.insert(group);
+  }
+
+  // Each changed group as it is now, to the app: its title, colour and pages of Lan's, or no pages once it closed. A
+  // group the app never heard of (an ephemeral one) closes unheard. Nothing once quitting starts: Chrome closes every
+  // page then, and so every group, which the app keeps.
+  void SendGroups() {
+    std::set<tab_groups::TabGroupId> changed;
+    changed.swap(changed_groups_);
+    if (!browser_ || !g_tab_group_handler || g_quit.IsClosing()) {
+      return;
+    }
+    TabStripModel* model = browser_->GetTabStripModel();
+    TabGroupModel* groups = model->group_model();
+    struct Change {
+      NSString* group;
+      NSString* title;
+      NSInteger color;
+      NSArray<LanBrowser*>* pages;
+    };
+    std::vector<Change> changes;
+    for (const tab_groups::TabGroupId& group : changed) {
+      NSString* identifier = NS(group.ToString());
+      if (!groups || !groups->ContainsTabGroup(group) || model->IsEphemeralTabGroup(group)) {
+        if (sent_groups_.erase(group)) {
+          changes.push_back({identifier, @"", 0, @[]});
+        }
+        continue;
+      }
+      const tab_groups::TabGroupVisualData* visuals = groups->GetTabGroup(group)->visual_data();
+      sent_groups_.insert(group);
+      changes.push_back({identifier, base::SysUTF16ToNSString(visuals->title()),
+                         static_cast<NSInteger>(visuals->color()), PagesIn(group)});
+    }
+    // After the walk: the app's handler may change the tab strip.
+    for (const Change& change : changes) {
+      if (g_tab_group_handler) {
+        g_tab_group_handler(change.group, change.title, change.color, change.pages);
+      }
+    }
+  }
+
   void Adopt(base::WeakPtr<content::WebContents> page,
              base::WeakPtr<content::WebContents> opener,
              base::WeakPtr<content::WebContents> before,
@@ -1078,10 +1589,24 @@ class PageHost : public TabStripModelObserver {
       return;
     }
     [host adoptContents:page.get()];
+    // An extension may have grouped the page before it was Lan's (chrome.tabs.create, then chrome.tabs.group), when
+    // the app heard of the group without it.
+    if (browser_ && page) {
+      TabStripModel* model = browser_->GetTabStripModel();
+      int index = model->GetIndexOfWebContents(page.get());
+      if (index != TabStripModel::kNoTab) {
+        if (std::optional<tab_groups::TabGroupId> group = model->GetTabGroupForTab(index)) {
+          QueueGroup(*group);
+        }
+      }
+    }
   }
 
   raw_ptr<BrowserWindowInterface> browser_;
   base::WeakPtr<content::WebContents> placeholder_;
+  // Groups changed since the app last heard (QueueGroup), and the groups it heard of and not yet of their closing.
+  std::set<tab_groups::TabGroupId> changed_groups_;
+  std::set<tab_groups::TabGroupId> sent_groups_;
 };
 
 std::map<Profile*, PageHost*>& Hosts() {
@@ -1089,8 +1614,26 @@ std::map<Profile*, PageHost*>& Hosts() {
   return *hosts;
 }
 
-// The Browser closed (Chrome quits): its profile gets a new one if a page asks again. The host itself stays
-// (it is still in the model's observer list while this runs); a few bytes, once per Browser.
+// Windows an extension opened on a page, which host their own pages (GitHub #1269). New pages never go to them:
+// each profile's host in Hosts() takes those.
+std::vector<PageHost*>& WindowHosts() {
+  static auto* hosts = new std::vector<PageHost*>();
+  return *hosts;
+}
+
+// Every host: the profiles' and the extensions' windows.
+std::vector<PageHost*> AllHosts() {
+  std::vector<PageHost*> all;
+  for (auto& [profile, host] : Hosts()) {
+    all.push_back(host);
+  }
+  all.insert(all.end(), WindowHosts().begin(), WindowHosts().end());
+  return all;
+}
+
+// The Browser closed (Chrome quits, or an extension's window lost its last page): its profile gets a new one if a
+// page asks again. The host itself stays (it is still in the model's observer list while this runs); a few bytes,
+// once per Browser.
 void PageHost::OnTabStripModelDestroyed(TabStripModel* model) {
   for (auto it = Hosts().begin(); it != Hosts().end(); ++it) {
     if (it->second == this) {
@@ -1098,13 +1641,14 @@ void PageHost::OnTabStripModelDestroyed(TabStripModel* model) {
       break;
     }
   }
+  std::erase(WindowHosts(), this);
   browser_ = nullptr;
   placeholder_ = nullptr;
 }
 
 // The page's tab in its host Browser, or nullptr.
 PageHost* HostOf(content::WebContents* contents) {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->browser() && host->browser()->GetTabStripModel()->GetIndexOfWebContents(contents) != TabStripModel::kNoTab) {
       return host;
     }
@@ -1112,16 +1656,52 @@ PageHost* HostOf(content::WebContents* contents) {
   return nullptr;
 }
 
-void PageActivation(content::WebContents* contents, bool by_page) {
-  LanBrowser* browser = BrowserFor(contents);
-  if ([browser.delegate respondsToSelector:@selector(browserRequestsActivation:byPage:)]) {
-    [browser.delegate browserRequestsActivation:browser byPage:by_page];
+// The id of the extension whose chrome.tabs.group made each tab group, by the group, while a host holds the group
+// (ExtensionMadeTabGroup). One map for every host: chrome.tabGroups.move takes a group to another window with its id.
+std::map<tab_groups::TabGroupId, std::string>& GroupMakers() {
+  static auto* makers = new std::map<tab_groups::TabGroupId, std::string>();
+  return *makers;
+}
+
+// Forgets the maker of each group that no host holds any more: the group closed, or its Browser did. Run before each
+// read and each new maker, so it doesn't depend on the group handler, which hears of a closing only while it is set.
+void ForgetMakersOfClosedGroups() {
+  std::erase_if(GroupMakers(), [](const auto& maker) {
+    return std::ranges::none_of(AllHosts(), [&](PageHost* host) { return host->Holds(maker.first); });
+  });
+}
+
+// An extension's chrome.tabs.group made `group` (patches/lan-extension-tab-group-maker.patch): the bridge keeps the
+// extension as its maker (GroupMakers). A group in a Browser of Chrome's own isn't Lan's, and with no app to tell (no
+// group handler) nothing is kept. `extension` is null for a call that came from no extension. The group is queued
+// already, and the app asks for the maker when it hears of the group, in a later task.
+void ExtensionMadeTabGroup(const extensions::Extension* extension, const tab_groups::TabGroupId& group) {
+  ForgetMakersOfClosedGroups();
+  if (!extension || !g_tab_group_handler) {
+    return;
+  }
+  for (PageHost* host : AllHosts()) {
+    if (host->Holds(group)) {
+      GroupMakers().emplace(group, extension->id());
+      return;
+    }
   }
 }
 
-// Keys in Lan's pages (patches/lan-keys.patch), as CEF's OnPreKeyEvent and OnKeyEvent gave them: Lan's
-// reserved shortcuts before the page, the rest after it; what both leave goes to the menu bar (⌘C, ⌘V, ⌘Z are
-// Edit menu items sent to the page).
+bool PageActivation(content::WebContents* contents, bool by_page) {
+  LanBrowser* browser = BrowserFor(contents);
+  // A web app's window isn't one of Lan's pages: Chrome brings it forward (#1914).
+  if (!browser && lan::IsWebAppPage(contents)) {
+    return false;
+  }
+  if ([browser.delegate respondsToSelector:@selector(browserRequestsActivation:byPage:)]) {
+    [browser.delegate browserRequestsActivation:browser byPage:by_page];
+  }
+  return true;
+}
+
+// Keys in Lan's pages (patches/lan-keys.patch): Lan's reserved shortcuts before the page, the rest after it; what
+// both leave goes to the menu bar (⌘C, ⌘V, ⌘Z are Edit menu items sent to the page).
 int KeyEvent(content::WebContents* contents, const input::NativeWebKeyboardEvent& event, bool unhandled) {
   LanBrowser* browser = BrowserFor(contents);
   // A page's DevTools: their keys are the page's, as in Chrome, where the frontend sits in the page's window (⌥⌘I
@@ -1173,13 +1753,17 @@ LanBrowser* DownloadPage(download::DownloadItem* item) {
   return it == LastPages().end() ? nil : it->second;
 }
 
-// A download's progress, for the page that started it (the CEF bridge's OnDownloadUpdated).
-void ReportDownload(download::DownloadItem* item) {
+// A download's progress, for the page that started it, and its leaving Chrome's list (`removed`, GitHub #1382).
+void ReportDownload(download::DownloadItem* item, bool removed) {
   LanBrowser* browser = DownloadPage(item);
   if (!browser) {
     return;
   }
   if (browser.isAgent) {
+    // An agent's download is its own to finish; the cancel before a removal already reached it.
+    if (removed) {
+      return;
+    }
     [browser agentDownloadItem:item];
     return;
   }
@@ -1192,6 +1776,7 @@ void ReportDownload(download::DownloadItem* item) {
   info.receivedBytes = item->GetReceivedBytes();
   info.totalBytes = item->GetTotalBytes();
   info.percent = item->PercentComplete();
+  info.saveAs = item->GetTargetDisposition() == download::DownloadItem::TARGET_DISPOSITION_PROMPT;
   switch (item->GetState()) {
     case download::DownloadItem::COMPLETE:
       info.state = LanDownloadStateComplete;
@@ -1205,11 +1790,16 @@ void ReportDownload(download::DownloadItem* item) {
     default:
       info.state = LanDownloadStateInProgress;
   }
+  if (removed) {
+    info.state = LanDownloadStateRemoved;
+  }
   [browser.delegate browser:browser didUpdateDownload:info];
 }
 
 // Where a download goes (patches/lan-downloads.patch): the app's handler, with the page's profile folder (nil
-// for Default and off the record) and the name Chrome suggests; without one, where Chrome suggests.
+// for Default and off the record), the name Chrome suggests and whether the download asks for a place of its own
+// (Save Image As…, Save Link As…, an extension's saveAs: true: TARGET_DISPOSITION_PROMPT, #2321); without one, where
+// Chrome suggests.
 void DownloadPath(download::DownloadItem* item,
                   const base::FilePath& suggested,
                   base::OnceCallback<void(std::optional<base::FilePath>)> done) {
@@ -1218,16 +1808,16 @@ void DownloadPath(download::DownloadItem* item,
     return;
   }
   LanBrowser* browser = DownloadPage(item);
-  // A hidden page permits only an explicitly requested download.
+  // An agent page saves only what its agent asked for, where it asked.
   if (browser.isAgent) {
     std::move(done).Run([browser agentDownloadTakes:item] ? std::optional<base::FilePath>(suggested) : std::nullopt);
     return;
   }
   NSString* profile = browser && !browser.isIncognito ? browser.profilePath : nil;
   NSString* name = NS(suggested.BaseName().value());
-  // Extension downloads can name subfolders. Pass only paths relative to this
-  // profile's Downloads folder, so Lan can place them under its chosen folder.
-  if (auto* context = content::DownloadItemUtils::GetBrowserContext(item)) {
+  // An extension's chrome.downloads.download names folders below the Downloads directory ("Folder/Sub/file.jpg",
+  // #1982): the app gets the path below Chrome's download folder, and saves in those folders below its own.
+  if (content::BrowserContext* context = content::DownloadItemUtils::GetBrowserContext(item)) {
     base::FilePath relative;
     if (DownloadPrefs::FromBrowserContext(context)->DownloadPath().AppendRelativePath(suggested, &relative) &&
         !relative.empty()) {
@@ -1235,15 +1825,15 @@ void DownloadPath(download::DownloadItem* item,
     }
   }
   __block base::OnceCallback<void(std::optional<base::FilePath>)> answer = std::move(done);
-  g_download_destination_handler(profile, name.length ? name : @"download", ^(NSString* path) {
+  BOOL save_as = item->GetTargetDisposition() == download::DownloadItem::TARGET_DISPOSITION_PROMPT;
+  g_download_destination_handler(profile, name.length ? name : @"download", save_as, ^(NSString* path) {
     if (answer) {
       std::move(answer).Run(path.length ? std::optional<base::FilePath>(base::FilePath(UTF8(path))) : std::nullopt);
     }
   });
 }
 
-// A page's permission request (patches/lan-permissions.patch): the app asks, as from the CEF bridge's
-// OnShowPermissionPrompt. nullptr for a page that isn't Lan's.
+// A page's permission request (patches/lan-permissions.patch): the app asks. nullptr for a page that isn't Lan's.
 std::unique_ptr<permissions::PermissionPrompt> MakeLanPrompt(content::WebContents* contents,
                                                              permissions::PermissionPrompt::Delegate* delegate) {
   LanBrowser* browser = BrowserFor(contents);
@@ -1267,7 +1857,38 @@ std::unique_ptr<permissions::PermissionPrompt> MakeLanPrompt(content::WebContent
       });
 }
 
-// Let Chromium handle other bubbles and pages whose host doesn't offer a save sheet.
+// Chrome's extension install prompt for a page of Lan's (patches/lan-extension-install-prompt.patch): the app asks in
+// its own sheet over the page's window when it takes the prompt (#998). A page that isn't Lan's, an app that leaves
+// the prompt (Chromium's dialog for every prompt but a plain install), and an app older than the hook get Chrome's.
+bool AskExtensionInstall(std::unique_ptr<ExtensionInstallPromptShowParams>& show_params,
+                         ExtensionInstallPrompt::DoneCallback& done,
+                         std::unique_ptr<extensions::InstallPromptData>& prompt,
+                         base::TimeDelta accept_delay) {
+  content::WebContents* contents = show_params->GetParentWebContents();
+  LanBrowser* browser = contents ? BrowserFor(contents) : nil;
+  if (![browser.delegate respondsToSelector:@selector(browser:asksExtensionInstall:icon:acceptDelay:completion:)]) {
+    return false;
+  }
+  LanBrowser* __weak weak = browser;
+  return lan::TakeExtensionInstallPrompt(
+      show_params, done, prompt, accept_delay,
+      ^lan::ExtensionInstallWithdraw(NSDictionary<NSString*, id>* dictionary, NSImage* icon, NSTimeInterval delay,
+                                     void (^answer)(BOOL)) {
+        LanBrowser* page = weak;
+        if (!page) {
+          return nil;
+        }
+        return [page.delegate browser:page
+                 asksExtensionInstall:dictionary
+                                 icon:icon
+                          acceptDelay:delay
+                           completion:answer];
+      });
+}
+
+// Chrome's "Save password?" for a page of Lan's (patches/lan-password-save-prompt.patch): the app asks in Arc's sheet
+// over the page's window when it takes the prompt (#1513). A page that isn't Lan's, every other password bubble, and
+// an app older than the hook get Chrome's bubble.
 bool AskPasswordSave(content::WebContents* contents, bool user_action) {
   LanBrowser* browser = BrowserFor(contents);
   if (![browser.delegate respondsToSelector:@selector(browser:asksPasswordSave:completion:)]) {
@@ -1286,8 +1907,8 @@ bool AskPasswordSave(content::WebContents* contents, bool user_action) {
       });
 }
 
-// Element fullscreen (patches/lan-fullscreen-status.patch): Lan's window shows it, as from CEF's
-// OnFullscreenModeChange; the page then lays out at its new size.
+// Element fullscreen (patches/lan-fullscreen-status.patch): Lan's window shows it; the page then lays out at its new
+// size.
 bool PageFullscreen(content::WebContents* contents, bool enter) {
   LanBrowser* browser = BrowserFor(contents);
   if (!browser) {
@@ -1347,18 +1968,27 @@ bool TargetURL(content::WebContents* contents, const GURL& url) {
 // page, to a listed domain. The page is the asking frame's; a frame's navigation has none, and then it is the
 // navigation's top frame (up to engine -10 such frames were never blocked).
 bool BlockRequest(const GURL& url, const content::GlobalRenderFrameHostId& frame, const url::Origin* top_frame) {
-  if (!lan_blocker::Enabled().load(std::memory_order_relaxed)) {
+  if (!lan_blocker::IsActive()) {
     return false;
   }
-  std::string page;
+  if (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIsWSOrWSS()) {
+    return false;
+  }
   if (content::RenderFrameHost* host = content::RenderFrameHost::FromID(frame)) {
-    page = lan_blocker::WebHost(host->GetOutermostMainFrame()->GetLastCommittedURL().spec());
-  } else if (top_frame && !top_frame->opaque()) {
-    page = lan_blocker::WebHost(top_frame->GetURL().spec());
-  } else {
-    return false;
+    const GURL& page_url = host->GetOutermostMainFrame()->GetLastCommittedURL();
+    if (!page_url.SchemeIsHTTPOrHTTPS() && !page_url.SchemeIsWSOrWSS()) {
+      return false;
+    }
+    return lan_blocker::ShouldBlockHosts(url.host(), page_url.host());
   }
-  return lan_blocker::ShouldBlock(lan_blocker::WebHost(url.spec()), page);
+  if (top_frame && !top_frame->opaque()) {
+    const GURL top_url = top_frame->GetURL();
+    if (!top_url.SchemeIsHTTPOrHTTPS() && !top_url.SchemeIsWSOrWSS()) {
+      return false;
+    }
+    return lan_blocker::ShouldBlockHosts(url.host(), top_url.host());
+  }
+  return false;
 }
 
 // The pop-ups Chrome's blocker holds back on a page, oldest first (patches/blocked-popups.patch), for Lan's
@@ -1418,7 +2048,7 @@ void TidySeparators(ui::SimpleMenuModel* model) {
   }
 }
 
-// Arc's page menus are Chrome's with a few changes (Arc 1.172; the CEF bridge's MakeArcMenu says which).
+// Arc's page menus are Chrome's with a few changes (Arc 1.172).
 void BuildArcMenu(content::WebContents* contents, const content::ContextMenuParams& params, ui::SimpleMenuModel* model) {
   LanBrowser* page = BrowserFor(contents);
   if (!page) {
@@ -1432,10 +2062,10 @@ void BuildArcMenu(content::WebContents* contents, const content::ContextMenuPara
   if (std::optional<size_t> new_window = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW)) {
     size_t at = *new_window;
     if ([page.delegate respondsToSelector:@selector(browser:requestsSplitPaneWithURL:)]) {
-      model->InsertItemAt(++at, kMenuOpenLinkSplitView, u"Open Link in Split View");
+      model->InsertItemAt(++at, kMenuOpenLinkSplitView, base::SysNSStringToUTF16(g_split_view_title));
     }
     if (!page.isIncognito) {
-      model->InsertItemAt(at + 1, kMenuOpenLinkLittleWindow, u"Open Link in Little Window");
+      model->InsertItemAt(at + 1, kMenuOpenLinkLittleWindow, base::SysNSStringToUTF16(g_little_window_title));
     }
   }
   // Arc has no reading mode rows; Chrome's open its side panel in the page's hidden Chrome window (#563).
@@ -1466,6 +2096,28 @@ void BuildArcMenu(content::WebContents* contents, const content::ContextMenuPara
     model->RemoveItemAt(*search);
     model->InsertItemAt(*copy, IDC_CONTENT_CONTEXT_SEARCHWEBFOR, label);
   }
+  // Selected text: macOS on-device "Translate “…”" next to the other selection items (#2131).
+  // The app (SelectionTranslation) decides eligibility and the localized title.
+  if (g_selection_translate_title &&
+      [page.delegate respondsToSelector:@selector(browser:requestsTranslationOfText:atRect:)]) {
+    if (NSString* title = g_selection_translate_title(
+            base::SysUTF16ToNSString(params.selection_text), !params.link_url.is_empty(),
+            params.form_control_type == blink::mojom::FormControlType::kInputPassword,
+            (params.edit_flags & blink::ContextMenuDataEditFlags::kCanTranslate) != 0);
+        title.length > 0) {
+      std::optional<size_t> insert_at;
+      if (std::optional<size_t> look_up = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_LOOK_UP)) {
+        insert_at = *look_up + 1;
+      } else if (std::optional<size_t> search_now = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_SEARCHWEBFOR)) {
+        insert_at = *search_now + 1;
+      } else if (std::optional<size_t> copy_now = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_COPY)) {
+        insert_at = *copy_now;
+      }
+      if (insert_at) {
+        model->InsertItemAt(*insert_at, kMenuTranslateSelection, base::SysNSStringToUTF16(title));
+      }
+    }
+  }
   // "Search Image with Google" becomes Chrome's own "Search <engine> for Image" (LanCore's PageMenuLabels).
   if (std::optional<size_t> lens = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE);
       lens && g_image_search_title) {
@@ -1477,7 +2129,7 @@ void BuildArcMenu(content::WebContents* contents, const content::ContextMenuPara
   if (std::optional<size_t> save_image = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_SAVEIMAGEAS);
       save_image && params.media_type == blink::mojom::ContextMenuDataMediaType::kImage &&
       [page.delegate respondsToSelector:@selector(browser:requestsCaptureOfImageAt:)]) {
-    model->InsertItemAt(*save_image + 1, kMenuCaptureImage, u"Capture Image…");
+    model->InsertItemAt(*save_image + 1, kMenuCaptureImage, base::SysNSStringToUTF16(g_capture_image_title));
   }
   TidySeparators(model);
 }
@@ -1490,6 +2142,14 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
   }
   id<LanBrowserDelegate> delegate = page.delegate;
   NSString* link = NS(params.link_url.spec());
+  if (command == kMenuOpenLinkNewTab || command == kMenuOpenLinkSplitView || command == kMenuOpenLinkLittleWindow ||
+      command == IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW) {
+    // As Chrome's own menu opens a link (RenderViewContextMenuBase::OpenURLWithExtraHeaders).
+    const GURL& document = params.frame_url.is_empty() ? params.page_url : params.frame_url;
+    NoteLink(contents, params.link_url, false, params.frame_origin,
+             content::Referrer::SanitizeForRequest(
+                 params.link_url, content::Referrer(document.GetAsReferrer(), params.referrer_policy)));
+  }
   switch (command) {
     case kMenuOpenLinkNewTab:
       [delegate browser:page requestsNewTabWithURL:link inBackground:g_link_menu_background];
@@ -1512,9 +2172,31 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
       [delegate browser:page requestsWindowWithURL:link kind:kind];
       return true;
     }
+    // Translate to <language>: the app picks the translator, as for its translate popover (on the Mac, #1201).
+    case IDC_CONTENT_CONTEXT_TRANSLATE:
+      if (![delegate respondsToSelector:@selector(browserRequestsPageTranslation:)]) {
+        return false;
+      }
+      [delegate browserRequestsPageTranslation:page];
+      return true;
     case kMenuCaptureImage:
       if ([delegate respondsToSelector:@selector(browser:requestsCaptureOfImageAt:)]) {
         [delegate browser:page requestsCaptureOfImageAt:NSMakePoint(params.x, params.y)];
+      }
+      return true;
+    case kMenuTranslateSelection:
+      if ([delegate respondsToSelector:@selector(browser:requestsTranslationOfText:atRect:)]) {
+        // Chrome moves the click's point from an iframe of another site to the page (RenderFrameHostImpl::ShowContextMenu)
+        // but leaves the selection's rectangle in that frame, and the popover pointed too high (#2131).
+        gfx::Point origin = params.selection_rect.origin();
+        content::RenderFrameHost* frame = params.form_field_dom_node_id.document.AsRenderFrameHostIfValid();
+        if (content::RenderWidgetHostView* view = frame ? frame->GetView() : nullptr) {
+          origin = view->TransformPointToRootCoordSpace(origin);
+        }
+        NSRect rect = !params.selection_rect.IsEmpty()
+                          ? NSMakeRect(origin.x(), origin.y(), params.selection_rect.width(), params.selection_rect.height())
+                          : (params.x >= 0 && params.y >= 0 ? NSMakeRect(params.x, params.y, 1, 1) : NSZeroRect);
+        [delegate browser:page requestsTranslationOfText:base::SysUTF16ToNSString(params.selection_text) atRect:rect];
       }
       return true;
     // View Page Source and View Frame Source go where ⌥⌘U goes, a view-source: tab in front (#348).
@@ -1529,15 +2211,16 @@ bool PageMenuCommand(content::WebContents* contents, const content::ContextMenuP
     case IDC_CONTENT_CONTEXT_INSPECTELEMENT:
       [page showDevToolsInspectingPoint:NSMakePoint(params.x, params.y)];
       return true;
+    // Chrome runs the rest. Some act on its Browser's active tab (Reload is chrome::Reload(GetBrowser())), which
+    // follows the page Lan focuses; a right-click leaves a window that isn't key as it is, so Reload in a Little
+    // Window on another display reloaded the browser window's page (#1979). The page right-clicked is the one.
     default:
-      // Chromium runs commands such as Reload on the active tab. A context
-      // click in a Little Window can leave the main window focused.
       [page makeChromeActiveTab];
       return false;
   }
 }
 
-// A test's command runs instead of the menu; the legacy suppression flag shows none.
+// A test's command runs instead of the menu; an MCP client's right-click shows none.
 bool PageMenuShow(content::WebContents* contents, RenderViewContextMenuBase* menu) {
   LanBrowser* page = BrowserFor(contents);
   if (!page) {
@@ -1575,6 +2258,20 @@ void Relaunch(const base::CommandLine& command_line) {
   }
 }
 
+// A tool on this Mac asks to debug Lan (#2427): the app asks the user. Without a handler, or while quitting, no.
+void AskDebugging(base::OnceCallback<void(bool)> answer) {
+  if (!g_remote_debugging_handler || g_quit.IsClosing()) {
+    std::move(answer).Run(false);
+    return;
+  }
+  __block base::OnceCallback<void(bool)> pending = std::move(answer);
+  g_remote_debugging_handler(^(BOOL allow) {
+    if (pending) {
+      std::move(pending).Run(allow);
+    }
+  });
+}
+
 bool IsLanPage(const content::WebContents* contents) {
   return BrowserFor(const_cast<content::WebContents*>(contents)) != nil;
 }
@@ -1596,9 +2293,42 @@ bool IsClosing(BrowserWindowInterface* browser) {
   return !browser || browser->IsDeleteScheduled() || UnloadController::From(browser)->is_attempting_to_close_browser();
 }
 
-// Return the profile's host, or nullptr during shutdown. Give new pages a new host if the old one is closing.
-// In 0.1.44 a page added to a closing window remained in its tab strip after the window features were destroyed.
-// ~Browser then called ExclusiveAccessManager::OnTabClosing on a null manager (engine-host-closes-page-added.scenario).
+// A host's WebViews attach no page (lan_hosted_page.h): a page Chrome puts in front there (a link opened in a new
+// tab) drew into the never-shown window from then on, and its Lan tab stayed blank (GitHub #469).
+void AttachNoPages(BrowserWindowInterface* browser) {
+  if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow())) {
+    widget->SetNativeWindowProperty(views::kLanPageHostWindow, widget);
+  }
+}
+
+// A window that becomes a host with pages already in it (StrayWindows::TakePages): the one Chrome had in front is
+// attached to the window's view, and AttachNoPages only stops the next one. It stayed there, in a window that is
+// never shown, so its Lan tab never drew: hidden, no frames (GitHub #1269, 0.1.66). Its WebViews let go of the
+// window's pages before Lan takes them; they attach none again.
+void DetachPages(BrowserWindowInterface* browser) {
+  views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow());
+  TabStripModel* tabs = browser->GetTabStripModel();
+  std::vector<views::View*> queue = {widget ? widget->GetRootView() : nullptr};
+  while (!queue.empty()) {
+    views::View* view = queue.back();
+    queue.pop_back();
+    if (!view) {
+      continue;
+    }
+    if (auto* web = views::AsViewClass<views::WebView>(view);
+        web && web->web_contents() &&
+        tabs->GetIndexOfWebContents(web->web_contents()) != TabStripModel::kNoTab) {
+      web->SetWebContents(nullptr);
+    }
+    for (views::View* child : view->children()) {
+      queue.push_back(child);
+    }
+  }
+}
+
+// The profile's host, or nullptr while Chrome shuts down. A page added to a host that was closing stayed in its tab
+// strip when Chrome deleted it, after its window's features had gone: ExclusiveAccessManager::OnTabClosing on a null
+// manager from ~Browser (0.1.44 crash reports). A closing host is left to close; a new one takes the page.
 PageHost* HostFor(Profile* profile) {
   auto it = Hosts().find(profile);
   if (it != Hosts().end()) {
@@ -1613,24 +2343,11 @@ PageHost* HostFor(Profile* profile) {
   g_making_host = true;
   BrowserWindowInterface* browser = CreateBrowserWindow(BrowserWindowCreateParams(*profile, false));
   g_making_host = false;
-  // Its WebViews attach no page (lan_hosted_page.h): a page Chrome puts in front here (a link opened in a new
-  // tab) drew into this never-shown window from then on, and its Lan tab stayed blank (GitHub #469).
-  if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(browser->GetWindow()->GetNativeWindow())) {
-    widget->SetNativeWindowProperty(views::kLanPageHostWindow, widget);
-  }
+  AttachNoPages(browser);
   auto* host = new PageHost(browser);
   Hosts()[profile] = host;
   return host;
 }
-
-// NativeWidgetMacNSWindow's switch for acting as a non-activating panel (Widget::SetActivationIndependence).
-}  // namespace
-
-@protocol LanActivationIndependentWindow
-- (void)setActivationIndependence:(BOOL)independence;
-@end
-
-namespace {
 
 // Chromium makes a Picture in Picture window (a video's, or Document PiP's) an ordinary window that
 // joins every desktop Space, so it went missing over another app's full-screen Space (GitHub #206).
@@ -1658,7 +2375,7 @@ void FloatOverFullScreenSpaces(NSWindow* window) {
 }
 
 bool IsHost(BrowserWindowInterface* browser) {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->browser() == browser) {
       return true;
     }
@@ -1666,14 +2383,19 @@ bool IsHost(BrowserWindowInterface* browser) {
   return false;
 }
 
-// Chrome windows Lan didn't make (the CEF bridge's stray page handling): a normal one, which Chrome opens for an
-// extension's windows.create or a welcome page after an extension loads, is never shown; its page becomes a
-// Lan tab through the app's stray page handler and the window closes. One with only a blank page (an extension's
-// windows.create({url: "about:blank"}), to fill later) has nothing to adopt and stays, unseen, so the extension's
-// window id keeps working (GitHub #578). A popup one (windows.create type popup) stays Chrome's window, as in Arc.
+// Chrome windows Lan didn't make: a normal one, which Chrome opens for an extension's windows.create or a welcome
+// page after an extension loads, is never shown. Its page becomes a Lan tab and the window stays, unseen, as that
+// page's host, so the extension's window id names the window its tab is in; the window closes with its last page
+// (GitHub #1269). One with only a blank page (an extension's windows.create({url: "about:blank"}), to fill later) has
+// nothing to adopt and stays, unseen, so the extension's window id keeps working (GitHub #578). A popup one
+// (windows.create type popup) stays Chrome's window, as in Arc.
 class StrayWindows : public BrowserCollectionObserver, public TabStripModelObserver {
  public:
-  void Start() { observation_.Observe(GlobalBrowserCollection::GetInstance()); }
+  void Start() {
+    if (!observation_.IsObserving()) {
+      observation_.Observe(GlobalBrowserCollection::GetInstance());
+    }
+  }
   void Stop() { observation_.Reset(); }
 
   void OnBrowserCreated(BrowserWindowInterface* browser) override {
@@ -1687,6 +2409,7 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       // frontend takes focus (a click in it), and Lan's window, where the frontend is, lost the keys. Chromium then
       // dropped mouse moves (no splitter cursor, no hover) and the next click only made Lan's window key again.
       MakeHostWindow(window);
+      StopWindowDrawing(window);
       // Out of Mission Control and ⌘`: on screen, though never seen (Mission Control showed one empty window per page
       // that had DevTools, GitHub #778). Only DevTools': a profile's page host is the parent of extension popups,
       // which Lan finds by that chain, and keeps the collection behaviour it had.
@@ -1715,6 +2438,7 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
     // Never seen, and never a reason to leave a full-screen Space (GitHub #38).
     window.alphaValue = 0;
     window.ignoresMouseEvents = YES;
+    window.sharingType = NSWindowSharingNone;
     window.collectionBehavior = (window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenPrimary) |
                                 NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
     // Nor key or main: windows.create shows it with makeKeyAndOrderFront, and one that stays (nothing to adopt)
@@ -1750,11 +2474,26 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       NSWindow* window = browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
       [g_host_windows removeObject:window];
       window.excludedFromWindowsMenu = NO;
+      if ([window respondsToSelector:@selector(setActivationIndependence:)]) {
+        [(id<LanActivationIndependentWindow>)window setActivationIndependence:NO];
+      }
       window.sharingType = NSWindowSharingReadOnly;
+      // Through the widget, not the window: a worker's DevTools (chrome://extensions ▸ Inspect views ▸ service worker)
+      // can't dock, so Chrome showed it while it was still made (DevToolsWindow::ScheduleShow), before this, at the
+      // alpha 0 MakeHostWindow gave it. Showing before its first frame, Chrome kept that 0 to put back when the frame
+      // came (kAlphaInsteadOfCATransaction), over the 1 set on the window here: the window took the keys and was
+      // never seen (GitHub #1823). The widget's opacity is the one Chrome puts back.
+      if (views::Widget* widget = views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window))) {
+        if (ui::Compositor* compositor = widget->GetCompositor()) {
+          compositor->SetVisible(true);
+        }
+        widget->SetOpacity(1.f);
+      }
       window.alphaValue = 1;
       window.ignoresMouseEvents = NO;
       return;
     }
+    StopWindowDrawing(browser->GetWindow()->GetNativeWindow().GetNativeNSWindow());
     devtools_[browser.get()] = page;
     [page devToolsOpened:browser.get()];
   }
@@ -1767,10 +2506,13 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       return;
     }
     TabStripModel* tabs = browser->GetTabStripModel();
-    NSString* profile = ProfileFolder(browser->GetProfile());
+    tabs->RemoveObserver(this);
     bool blank_only = true;
+    std::vector<content::WebContents*> pages;
+    std::vector<content::WebContents*> empty_tabs;
     for (int i = 0; i < tabs->count(); ++i) {
-      std::string url = tabs->GetWebContentsAt(i)->GetVisibleURL().spec();
+      content::WebContents* page = tabs->GetWebContentsAt(i);
+      std::string url = page->GetVisibleURL().spec();
       // A blank page: what an extension's windows.create({url: "about:blank"}) starts with, to fill it later.
       if (url.empty() || url == url::kAboutBlankURL) {
         continue;
@@ -1778,20 +2520,59 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       blank_only = false;
       // Chrome's own empty tab (after a Web Store install): nobody asked for it.
       if (base::StartsWith(url, "chrome://newtab") || base::StartsWith(url, "chrome://new-tab-page")) {
+        empty_tabs.push_back(page);
         continue;
       }
-      if (g_stray_page_handler) {
-        g_stray_page_handler(NS(url), profile);
-      }
+      pages.push_back(page);
     }
-    tabs->RemoveObserver(this);
-    // Only blank pages: the window stays, unseen, for the extension that made it, as the CEF bridge kept it (GitHub
-    // #578). Closed, the id windows.create gave back named no window: windows.get, tabs.query and tabs.create on it
-    // all failed, and windows.getAll never listed it.
+    // Only blank pages: the window stays, unseen, for the extension that made it (GitHub #578). Closed, the id
+    // windows.create gave back named no window: windows.get, tabs.query and tabs.create on it all failed, and
+    // windows.getAll never listed it.
     if (blank_only && tabs->count() > 0) {
+      NSWindow* window = browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
+      if (window) {
+        window.sharingType = NSWindowSharingNone;
+        StopWindowDrawing(window);
+      }
       return;
     }
-    browser->GetWindow()->Close();
+    // A page opened by a page (a ⇧-clicked link, which Chromium puts in a window of its own when Shift-click Peek is
+    // off): Chrome makes the clicked page's tab its opener, where an extension's windows.create leaves none. It goes
+    // where the stray handler puts it, on the window's profile: a new incognito window for an incognito page (GitHub
+    // #907). Engine -14 to -15 (0.1.66) hosted it here as an extension's window, so it skipped the stray handler and
+    // no new incognito window opened for it (incognito-shift-click-stays-private).
+    bool opened_by_a_page = false;
+    for (int i = 0; i < tabs->count(); ++i) {
+      if (tabs->GetOpenerOfTabAt(i)) {
+        opened_by_a_page = true;
+      }
+    }
+    if (pages.empty() || !g_extension_tab_handler || opened_by_a_page) {
+      NSString* profile = ProfileFolder(browser->GetProfile());
+      for (content::WebContents* page : pages) {
+        if (g_stray_page_handler) {
+          g_stray_page_handler(NS(page->GetVisibleURL().spec()), profile);
+        }
+      }
+      browser->GetWindow()->Close();
+      return;
+    }
+    // A page: the window stays and hosts it where it is, unseen, and the page becomes a Lan tab, as an extension's
+    // tabs.create page does (GitHub #292). It isn't loaded again, and the window id windows.create gave back lists
+    // the tab the page runs in: tabs.query({windowId}), windows.get and tabs.create({windowId}) work on it, as in
+    // Chrome. Lan made the page a new tab of its own and closed the window, so an extension that looks its tab up
+    // by the window's id (Trezor Connect's, in wallets such as Rabby) never found it (GitHub #1269).
+    content::WebContents* active = tabs->GetActiveWebContents();
+    for (content::WebContents* empty : empty_tabs) {
+      chrome::CloseWebContents(browser.get(), empty, false);
+    }
+    AttachNoPages(browser.get());
+    DetachPages(browser.get());
+    auto* host = new PageHost(browser.get(), /*own_window=*/true);
+    WindowHosts().push_back(host);
+    for (content::WebContents* page : pages) {
+      host->AdoptOwnPage(page, /*background=*/page != active);
+    }
   }
 
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver> observation_{this};
@@ -1813,8 +2594,53 @@ base::FilePath ProfileDir(NSString* profilePath) {
   return profilePath.length ? base::FilePath(UTF8(profilePath)) : profiles->user_data_dir().AppendASCII("Default");
 }
 
-// LAN_AUTH_SERVER_ALLOWLIST takes precedence over the Chrome or Edge AuthServerAllowlist
-// configured by a device management profile (e.g. "*.example.com").
+// The profile every clean MCP tab's off-the-record profile is made on. An off-the-record profile reads much of the one
+// it is made on: its saved passwords (ProfilePasswordStoreFactory redirects to the original), its site settings and the
+// extensions allowed in incognito. So it is an empty one of Lan's own and never the user's. Its name is a clean
+// profile's (MCPCleanProfile.isFolder), so the next launch removes the folder.
+base::FilePath AgentCleanBaseDir() {
+  return g_browser_process->profile_manager()->user_data_dir().AppendASCII(
+      "Agent Clean 00000000-0000-0000-0000-000000000000");
+}
+
+// A clean MCP session's ("Agent Clean <UUID>") own off-the-record profile on AgentCleanBaseDir: apart from every other
+// session's, and destroyed when its connection ends, though DestroyProfileOnBrowserClose is off (#2273).
+std::map<std::string, Profile::OTRProfileID>& AgentCleanOTRProfileIDs() {
+  static auto* ids = new std::map<std::string, Profile::OTRProfileID>();
+  return *ids;
+}
+
+std::string AgentCleanSessionKey(NSString* profile_path) {
+  if (!profile_path.length) {
+    return "";
+  }
+  NSString* folder = profile_path.lastPathComponent;
+  if (![folder hasPrefix:@"Agent Clean "]) {
+    return "";
+  }
+  return UTF8(folder);
+}
+
+Profile* AgentCleanProfile(Profile* original_profile, const std::string& key) {
+  auto& ids = AgentCleanOTRProfileIDs();
+  auto it = ids.find(key);
+  if (it == ids.end()) {
+    it = ids.emplace(key, Profile::OTRProfileID::CreateUniqueForDevTools()).first;
+  }
+  return original_profile->GetOffTheRecordProfile(it->second, /*create_if_needed=*/true);
+}
+
+void DestroyAgentCleanOTRProfile(base::WeakPtr<Profile> weak_profile) {
+  if (g_quit.IsClosing()) {
+    return;
+  }
+  if (Profile* profile = weak_profile.get()) {
+    ProfileDestroyer::DestroyOTRProfileWhenAppropriateWithTimeout(profile, base::Seconds(60));
+  }
+}
+
+// AuthServerAllowlist as an MDM sets it for Chrome or Edge (e.g. "*.example.com"), which Lan's own bundle id
+// doesn't get; LAN_AUTH_SERVER_ALLOWLIST overrides it for machines without such a profile.
 NSString* ManagedAuthServerAllowlist() {
   NSString* env = NSProcessInfo.processInfo.environment[@"LAN_AUTH_SERVER_ALLOWLIST"];
   if (env.length) {
@@ -1835,7 +2661,7 @@ NSString* ManagedAuthServerAllowlist() {
 //
 // With --remote-debugging-pipe Chrome reads protocol messages from fd 3 and writes replies to fd 4,
 // NUL-terminated. Chrome runs in this process, so Lan holds the other ends: a trusted client with no port open
-// to anyone else (the CEF bridge's, as it was).
+// to anyone else.
 int g_cdp_write_fd = -1;
 dispatch_source_t g_cdp_read_source;
 NSMutableData* g_cdp_buffer = nil;
@@ -1869,12 +2695,23 @@ void CDPDeliver(NSData* chunk) {
   message[@"error"] ? done(nil, json) : done(json, nil);
 }
 
+// Free, or on /dev/null: Lan holds 3 and 4 there from its first line until the pipe goes over them (dup2 swaps in one
+// step), so a file another thread opens meanwhile can't get one (crash-launch-pipe-race).
+bool CDPPipeCanUse(int fd) {
+  struct stat there;
+  if (fstat(fd, &there) != 0) {
+    return errno == EBADF;
+  }
+  struct stat null;
+  return S_ISCHR(there.st_mode) && stat("/dev/null", &null) == 0 && there.st_rdev == null.st_rdev;
+}
+
 // Makes the pipe pair on fds 3 and 4. False (and no pipe) when either is in use.
 bool CDPPipeSetUp() {
   if (g_cdp_write_fd >= 0) {
     return true;
   }
-  if (fcntl(3, F_GETFD) != -1 || fcntl(4, F_GETFD) != -1) {
+  if (!CDPPipeCanUse(3) || !CDPPipeCanUse(4)) {
     return false;
   }
   int to_chrome[2];
@@ -1926,13 +2763,48 @@ bool CDPPipeSetUp() {
   return true;
 }
 
+// Targets background non-audible renderer processes through Chromium's MemoryCoordinator without throttling active or
+// audible tabs.
+class LanRendererTrimPolicy : public content::PredicateMemoryCoordinatorPolicy {
+ public:
+  explicit LanRendererTrimPolicy(content::MemoryCoordinatorPolicyManager& manager)
+      : content::PredicateMemoryCoordinatorPolicy(
+            manager,
+            base::BindRepeating(&LanRendererTrimPolicy::Matches, base::Unretained(this))),
+        registration_(manager, *this) {}
+
+  void Trim(std::set<content::ChildProcessId> excluded_renderers) {
+    excluded_renderers_ = std::move(excluded_renderers);
+    SetLimit(base::MemoryLimit::ModeratePressureThreshold(), /*release_memory=*/true);
+    SetLimit(base::MemoryLimit::Default(), /*release_memory=*/false);
+    excluded_renderers_.clear();
+  }
+
+ private:
+  bool Matches(uint32_t consumer_id,
+               std::string_view consumer_name,
+               base::MemoryConsumerTraits traits,
+               content::ProcessType process_type,
+               content::ChildProcessId child_process_id) const {
+    return process_type == content::PROCESS_TYPE_RENDERER && !excluded_renderers_.contains(child_process_id);
+  }
+
+  std::set<content::ChildProcessId> excluded_renderers_;
+  content::MemoryCoordinatorPolicyRegistration registration_;
+};
+
+LanRendererTrimPolicy* g_renderer_trim_policy = nullptr;
+base::OneShotTimer* g_hidden_frame_eviction_timer = nullptr;
+id g_app_hide_observer = nil;
+id g_app_unhide_observer = nil;
+
 }  // namespace
 
 namespace lan {
 
 // Chrome closes its windows at quit: the hidden ones leave Lan's windows first.
 void DetachHostWindows() {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     NSWindow* hidden = host->window();
     [hidden.parentWindow removeChildWindow:hidden];
   }
@@ -1943,6 +2815,93 @@ void DropSparePages() {
     [spare dropSpareContents];
   }
   [SparePages() removeAllObjects];
+}
+
+void TrimMemory(bool app_hidden, bool immediate_frame_eviction) {
+  if (g_quit.IsClosing() || !g_browser_process) {
+    return;
+  }
+  // Off the UI thread: PartitionAlloc walks every partition.
+  base::ThreadPool::PostTask(FROM_HERE, {base::TaskPriority::BEST_EFFORT}, base::BindOnce([] {
+                               ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll();
+                             }));
+  if (!app_hidden && !immediate_frame_eviction) {
+    return;
+  }
+  NSLog(@"Lan: trim memory appHidden=%d pressure=%d", app_hidden ? 1 : 0, immediate_frame_eviction ? 1 : 0);
+  content::SpareRenderProcessHostManager::Get().CleanupSparesForTesting();
+
+  std::vector<base::WeakPtr<content::WebContents>> pages;
+  pages.reserve(PagesByContents().size());
+  for (const auto& entry : PagesByContents()) {
+    content::WebContents* contents = entry.first;
+    if (contents && !contents->IsBeingDestroyed()) {
+      pages.push_back(contents->GetWeakPtr());
+    }
+  }
+  if (immediate_frame_eviction) {
+    for (const base::WeakPtr<content::WebContents>& weak : pages) {
+      if (content::WebContents* contents = weak.get(); contents && !contents->IsBeingDestroyed()) {
+        contents->GetController().GetBackForwardCache().Flush(
+            content::BackForwardCache::NotRestoredReason::kCacheFlushed);
+      }
+    }
+  }
+
+  if (immediate_frame_eviction) {
+    if (g_hidden_frame_eviction_timer) {
+      g_hidden_frame_eviction_timer->Stop();
+    }
+    if (viz::FrameEvictionManager* eviction = viz::FrameEvictionManager::GetInstance()) {
+      eviction->PurgeAllUnlockedFrames();
+    }
+  } else if (app_hidden) {
+    if (!g_hidden_frame_eviction_timer) {
+      g_hidden_frame_eviction_timer = new base::OneShotTimer();
+    }
+    NSLog(@"Lan: frame eviction scheduled delay=15s");
+    g_hidden_frame_eviction_timer->Start(FROM_HERE, base::Seconds(15), base::BindOnce([] {
+                                           if (g_quit.IsClosing() || !NSApp.isHidden) {
+                                             return;
+                                           }
+                                           if (viz::FrameEvictionManager* eviction =
+                                                   viz::FrameEvictionManager::GetInstance()) {
+                                             eviction->PurgeAllUnlockedFrames();
+                                             NSLog(@"Lan: frame eviction ran");
+                                           }
+                                         }));
+  }
+
+  if (g_renderer_trim_policy) {
+    std::set<content::ChildProcessId> excluded;
+    for (const base::WeakPtr<content::WebContents>& weak : pages) {
+      content::WebContents* contents = weak.get();
+      if (!contents || contents->IsBeingDestroyed()) {
+        continue;
+      }
+      bool keep_warm =
+          contents->IsCurrentlyAudible() ||
+          (!app_hidden && contents->GetVisibility() == content::Visibility::VISIBLE);
+      if (!keep_warm) {
+        continue;
+      }
+      contents->GetPrimaryMainFrame()->ForEachRenderFrameHost([&](content::RenderFrameHost* frame) {
+        if (frame->IsRenderFrameLive()) {
+          excluded.insert(frame->GetProcess()->GetID());
+        }
+      });
+    }
+    g_renderer_trim_policy->Trim(std::move(excluded));
+  }
+
+  // Forward moderate pressure to GPU and NetworkService via BrowserChildProcessHostImpl, then restore the OS level.
+  // Only under real pressure: everything in this process hears it too, and the back/forward cache drops to 1 page for
+  // a hidden tab and 3 for a visible one (MemoryPressureListenerPolicy), so ⌘H would lose what was typed two pages back.
+  if (immediate_frame_eviction && base::MemoryPressureSource::Exists() &&
+      !base::MemoryPressureSource::AreNotificationsSuppressed()) {
+    base::MemoryPressureSuppressionToken suppress;
+    base::MemoryPressureSource::SimulatePressureNotification(base::MEMORY_PRESSURE_LEVEL_MODERATE);
+  }
 }
 
 // Called after Chromium's beforeunload checks, while the tab modal managers
@@ -1985,11 +2944,9 @@ void FinishBrowserShutdown() {
   }
   NSLog(@"Lan: quit: committed");
   StopBrowserServices();
-  // Chrome stays alive while its browser-level DevTools pipe is connected.
-  if (g_cdp_write_fd >= 0) {
-    close(g_cdp_write_fd);
-    g_cdp_write_fd = -1;
-  }
+  // Let the browser exit without disconnecting the pipe. An early disconnect
+  // asks Chrome to quit again via CloseBrowserSoon, skipping unload handlers.
+  ChromeDevToolsManagerDelegate::AllowBrowserToClose();
   // Releasing this pin may synchronously begin ending Chrome's run loop.
   auto* keep_alive = g_keep_alive;
   g_keep_alive = nullptr;
@@ -1997,6 +2954,21 @@ void FinishBrowserShutdown() {
 }
 
 void StopBridge() {
+  if (g_hidden_frame_eviction_timer) {
+    g_hidden_frame_eviction_timer->Stop();
+    delete g_hidden_frame_eviction_timer;
+    g_hidden_frame_eviction_timer = nullptr;
+  }
+  if (g_app_hide_observer) {
+    [NSNotificationCenter.defaultCenter removeObserver:g_app_hide_observer];
+    g_app_hide_observer = nil;
+  }
+  if (g_app_unhide_observer) {
+    [NSNotificationCenter.defaultCenter removeObserver:g_app_unhide_observer];
+    g_app_unhide_observer = nil;
+  }
+  delete g_renderer_trim_policy;
+  g_renderer_trim_policy = nullptr;
   if (g_ready) {
     // The normal terminating notification runs inside Chrome's main loop.
     // On another exit path the loop may already be gone here; releasing
@@ -2011,7 +2983,7 @@ void StopBridge() {
 // MARK: Links Lan opens its own way
 
 // The last click (left mouse-up) or Return in any window, for the link Chromium opens a moment after it: where it
-// landed and the keys held (the CEF bridge's LanNoteLastPress). Set in -[LanApplication sendEvent:].
+// landed and the keys held. Set in -[LanApplication sendEvent:].
 NSWindow* __weak g_last_press_window = nil;
 // The page that took the focus last (pageFocused).
 LanBrowser* __weak g_last_focused_page = nil;
@@ -2116,33 +3088,87 @@ bool OpensSplitPane(LanBrowser* page, NSString* url, WindowOpenDisposition dispo
   return true;
 }
 
-// patches/lan-links.patch: a link a page of Lan's opens elsewhere than its own tab, in the CEF bridge's order
-// (OnBeforePopup): another app's address, a Little Window, a split pane, then a Peek for a clicked target=_blank
-// link (Shift-click: Chrome's new window). window.open with features (a sign-in pop-up) stays a pop-up.
-bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposition disposition, bool user_gesture) {
+// The page a site the profile let open `url`'s kind of link would show for it (navigator.registerProtocolHandler, Gmail
+// for mailto:, GitHub #1103), or an empty URL. Chrome swaps it in as the request starts (ProtocolHandlerThrottle), but
+// Chrome decides a link is another app's before that, and Lan's hook takes it there: Lan asks first.
+GURL LinkHandlerPage(content::WebContents* contents, const GURL& url) {
+  if (!contents || url.SchemeIsHTTPOrHTTPS()) {
+    return GURL();
+  }
+  custom_handlers::ProtocolHandlerRegistry* registry =
+      ProtocolHandlerRegistryFactory::GetForBrowserContext(contents->GetBrowserContext());
+  if (!registry || !registry->IsHandledProtocol(url.GetScheme())) {
+    return GURL();
+  }
+  GURL page = registry->Translate(url);
+  return page.SchemeIsHTTPOrHTTPS() ? page : GURL();
+}
+
+// patches/lan-links.patch: a link a page of Lan's opens elsewhere than its own tab, in this order: another app's
+// address, a Little Window, a split pane, then a Peek for a clicked target=_blank link (Shift-click: Chrome's new
+// window). window.open with features (a sign-in pop-up) stays a pop-up. `keeps_opener`: a page window.open made
+// without noopener, which its opener holds and goes on using (Dropbox's Print opens its print page so). The page's
+// window says whether it stays a pop-up instead (a Little Window's does: loading it in place replaced the opener
+// itself, #1335). A target=_blank link has no opener (Chrome's noopener default), so it never asks.
+bool LinkOpen(content::WebContents* source,
+              const GURL& gurl,
+              WindowOpenDisposition disposition,
+              bool user_gesture,
+              bool keeps_opener,
+              const std::optional<url::Origin>& initiator_origin,
+              const content::Referrer& referrer) {
+  OpenedLink made = std::exchange(MadeForLink(), OpenedLink());
   LanBrowser* page = BrowserFor(source);
   if (!page || g_quit.IsClosing()) {
     return false;
   }
   NSString* url = NS(gurl.spec());
+  // A kind of link a site handles: Chrome's own new tab, whose first load goes to that site (ExternalProtocol).
+  if (LinkHandlerPage(source, gurl).is_valid()) {
+    return false;
+  }
   // A link or window.open: the page that asked is the origin that started it.
   if (AskAppLink(page, source, gurl, user_gesture, source->GetPrimaryMainFrame()->GetLastCommittedOrigin())) {
     return true;
   }
+  // A windowless agent page has no tab host to adopt a pop-up or new tab; drop it here so Chromium neither spins up
+  // a throwaway page for PageHost::Adopt to close nor leaks a new window into StrayWindows.
+  if (page.isAgent && !page.delegate) {
+    return true;
+  }
+  if (!initiator_origin && made.url == gurl) {
+    NoteLink(source, gurl, user_gesture, made.frame, made.referrer);
+  } else {
+    NoteLink(source, gurl, user_gesture, initiator_origin, referrer);
+  }
   if (OpensLittleWindow(page, url, disposition, user_gesture) || OpensSplitPane(page, url, disposition, user_gesture)) {
     return true;
   }
+  // From here the link is Chromium's to open unless it peeks.
+  base::ScopedClosureRunner chromium_opens(base::BindOnce([] { PendingLink() = OpenedLink(); }));
+  if (keeps_opener && disposition == WindowOpenDisposition::kNewForegroundTab &&
+      [page.delegate respondsToSelector:@selector(browser:keepsOpenedPageForURL:)] &&
+      [page.delegate browser:page keepsOpenedPageForURL:url]) {
+    return false;
+  }
   bool peek_kind = disposition == WindowOpenDisposition::kNewForegroundTab ||
                    disposition == WindowOpenDisposition::kNewWindow;
-  return user_gesture && peek_kind &&
-         [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)] &&
-         [page.delegate browser:page
-                opensPeekForURL:url
-                     shiftClick:disposition == WindowOpenDisposition::kNewWindow
-                         newTab:disposition == WindowOpenDisposition::kNewForegroundTab];
+  if (!user_gesture || !peek_kind ||
+      ![page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)]) {
+    return false;
+  }
+  bool peeks = [page.delegate browser:page
+                      opensPeekForURL:url
+                           shiftClick:disposition == WindowOpenDisposition::kNewWindow
+                               newTab:disposition == WindowOpenDisposition::kNewForegroundTab];
+  if (peeks) {
+    std::ignore = chromium_opens.Release();
+  }
+  return peeks;
 }
 
-// The host decides how to open external links. A web page cannot run Lan commands.
+// Another app's address, or Lan's lan-boost:, from a page of Lan's: Lan's app asks about it (AppLinkPrompt). lan:
+// is Lan's own scripting scheme, which a page never drives.
 bool ExternalProtocol(content::WebContents* contents,
                       const GURL& url,
                       bool user_gesture,
@@ -2154,12 +3180,32 @@ bool ExternalProtocol(content::WebContents* contents,
   if (url.SchemeIs(kCommandScheme)) {
     return true;
   }
+  // A kind of link a site was let open (Gmail for mailto:, #1103): that site's page loads in this tab instead, as in
+  // Chrome, whether a link in the page, a new tab's first load or a link from another app took it here. On the next
+  // turn: Chrome is still choosing how to load this one, which then stops.
+  GURL handler_page = LinkHandlerPage(contents, url);
+  if (handler_page.is_valid()) {
+    NSLog(@"Lan: %s: goes to %s, the site that handles it", std::string(url.GetScheme()).c_str(),
+          std::string(handler_page.host()).c_str());
+    base::WeakPtr<content::WebContents> weak = contents->GetWeakPtr();
+    Later(base::BindOnce(
+        [](base::WeakPtr<content::WebContents> weak, GURL page, bool user_gesture) {
+          if (!weak) {
+            return;
+          }
+          content::NavigationController::LoadURLParams params(page);
+          params.transition_type = ui::PAGE_TRANSITION_LINK;
+          params.has_user_gesture = user_gesture;
+          weak->GetController().LoadURLWithParams(params);
+        },
+        weak, handler_page, user_gesture));
+    return true;
+  }
   return AskAppLink(page, contents, url, user_gesture, initiating_origin);
 }
 
-// A page of Lan's own navigation, before its request goes out (the CEF bridge's OnBeforeBrowse): a clicked link
-// that opens in a Peek, or a page Lan shows in its WebKit engine (ProtectedMediaSites: a sign-in's one-time code
-// isn't spent here).
+// A page of Lan's own navigation, before its request goes out: a clicked link that opens in a Peek, or a page Lan
+// shows in its WebKit engine (ProtectedMediaSites: a sign-in's one-time code isn't spent here).
 class LanNavigationThrottle : public content::NavigationThrottle {
  public:
   explicit LanNavigationThrottle(content::NavigationThrottleRegistry& registry)
@@ -2181,36 +3227,61 @@ class LanNavigationThrottle : public content::NavigationThrottle {
         !handle->GetWebContents()->GetController().IsInitialNavigation() &&
         ui::PageTransitionCoreTypeIs(transition, ui::PAGE_TRANSITION_LINK) &&
         !(transition & ui::PAGE_TRANSITION_FORWARD_BACK) &&
-        [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)] &&
-        [page.delegate browser:page opensPeekForURL:url shiftClick:NO newTab:NO]) {
-      return CANCEL_AND_IGNORE;
+        [page.delegate respondsToSelector:@selector(browser:opensPeekForURL:shiftClick:newTab:)]) {
+      NoteLink(handle->GetWebContents(), handle->GetURL(), true, handle->GetInitiatorOrigin(),
+               content::Referrer(handle->GetReferrer()));
+      if ([page.delegate browser:page opensPeekForURL:url shiftClick:NO newTab:NO]) {
+        return CANCEL_AND_IGNORE;
+      }
+      PendingLink() = OpenedLink();
     }
-    if ([page.delegate respondsToSelector:@selector(browser:handsOffNavigationToURL:method:)] &&
-        [page.delegate browser:page handsOffNavigationToURL:url method:handle->IsPost() ? @"POST" : @"GET"]) {
-      return CANCEL_AND_IGNORE;
+    return HandsOff(handle, url) ? CANCEL_AND_IGNORE : PROCEED;
+  }
+
+  // A server's redirect to a page Lan shows in WebKit (spotify.com sends a typed address on to open.spotify.com, #1437):
+  // it moves there before the redirected request goes out, as a link to it does. Chromium asked only at the start, and
+  // Spotify's player then stayed in Chromium, where its licence server turns Widevine away and every track skips.
+  ThrottleCheckResult WillRedirectRequest() override {
+    content::NavigationHandle* handle = navigation_handle();
+    if (!handle->IsInPrimaryMainFrame()) {
+      return PROCEED;
     }
-    return PROCEED;
+    return HandsOff(handle, NS(handle->GetURL().spec())) ? CANCEL_AND_IGNORE : PROCEED;
   }
 
   const char* GetNameForLogging() override { return "LanNavigationThrottle"; }
+
+ private:
+  // The page's tab takes the navigation to the other engine (ProtectedMediaSites.handoff): true when it did.
+  bool HandsOff(content::NavigationHandle* handle, NSString* url) {
+    LanBrowser* page = BrowserFor(handle->GetWebContents());
+    return page && [page.delegate respondsToSelector:@selector(browser:handsOffNavigationToURL:method:)] &&
+           [page.delegate browser:page handsOffNavigationToURL:url method:handle->IsPost() ? @"POST" : @"GET"];
+  }
 };
 
 void AddNavigationThrottles(content::NavigationThrottleRegistry& registry) {
   if (BrowserFor(registry.GetNavigationHandle().GetWebContents())) {
     registry.AddThrottle(std::make_unique<LanNavigationThrottle>(registry));
+  } else {
+    lan::AddWebAppNavigationThrottle(registry);
   }
 }
 
 // Chromium makes an Option-clicked link a download of it; Arc opens it in Split View (#298). The click that asked
 // is the last one in this page, a moment ago.
-bool DownloadIntercept(content::WebContents* contents, const GURL& url) {
+bool DownloadIntercept(content::WebContents* contents, const GURL& url, const std::string& request_origin) {
   LanBrowser* page = BrowserFor(contents);
   if (!page || ![page.delegate respondsToSelector:@selector(browser:opensSplitForDownloadURL:clickModifiers:clickAge:)]) {
     return false;
   }
   NSEventModifierFlags modifiers = 0;
   NSTimeInterval age = LastPressInPage(page, &modifiers);
+  GURL frame(request_origin);
+  NoteLink(contents, url, false, frame.is_valid() ? std::make_optional(url::Origin::Create(frame)) : std::nullopt,
+           content::Referrer());
   if (![page.delegate browser:page opensSplitForDownloadURL:NS(url.spec()) clickModifiers:modifiers clickAge:age]) {
+    PendingLink() = OpenedLink();
     return false;
   }
   g_last_press_time = -1;  // one click, one pane
@@ -2227,6 +3298,7 @@ void RunReadyBlocks() {
   g_key_event = &KeyEvent;
   g_download_path = &DownloadPath;
   g_permission_prompt = &MakeLanPrompt;
+  g_extension_install_prompt = &AskExtensionInstall;
   g_password_prompt = &AskPasswordSave;
   g_password_prompt_close = &lan::ClosePasswordPrompt;
   g_page_fullscreen = &PageFullscreen;
@@ -2241,18 +3313,40 @@ void RunReadyBlocks() {
   g_page_menu_command = &PageMenuCommand;
   g_page_menu_show = &PageMenuShow;
   g_relaunch = &Relaunch;
+  g_debugging_approval = &AskDebugging;
   g_link_open = &LinkOpen;
   g_external_protocol = &ExternalProtocol;
+  // A copy on its own data folder (a scenario's) leaves the Mac's apps for links alone (#1103).
+  g_test_copy = getenv("LAN_DATA_DIR") != nullptr && getenv("LAN_DATA_DIR")[0] != 0;
   g_navigation_throttles = &AddNavigationThrottles;
   g_download_intercept = &DownloadIntercept;
   g_closing_without_asking = &ClosingWithoutAsking;
-  // Lan's app holds a request from a tab behind until its tab shows (BrowserManager, PermissionAsk), as on CEF.
+  g_extension_made_tab_group = &ExtensionMadeTabGroup;
+  // Lan's app holds a request from a tab behind until its tab shows (BrowserManager, PermissionAsk).
   permissions::lan::g_asks_from_any_tab = [](content::WebContents* contents) { return BrowserFor(contents) != nil; };
   MediaCaptureDevicesDispatcher::GetInstance()->GetMediaStreamCaptureIndicator()->AddObserver(&Captures());
   blocked_content::PopupBlockerTabHelper::SetLanListChangedCallback(base::BindRepeating(&BlockedPopupsChanged));
   StartDownloads(&ReportDownload);
   Strays().Start();
   StartProfilePrefs();
+  StartSidebarBookmarks();
+  g_renderer_trim_policy = new LanRendererTrimPolicy(content::BrowserMemoryCoordinator::Get().policy_manager());
+  g_app_hide_observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidHideNotification
+                                                                        object:NSApp
+                                                                         queue:NSOperationQueue.mainQueue
+                                                                    usingBlock:^(NSNotification*) {
+                                                                      lan::TrimMemory(/*app_hidden=*/true);
+                                                                    }];
+  g_app_unhide_observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillUnhideNotification
+                                                                          object:NSApp
+                                                                           queue:NSOperationQueue.mainQueue
+                                                                      usingBlock:^(NSNotification*) {
+                                                                        if (g_hidden_frame_eviction_timer &&
+                                                                            g_hidden_frame_eviction_timer->IsRunning()) {
+                                                                          g_hidden_frame_eviction_timer->Stop();
+                                                                          NSLog(@"Lan: frame eviction cancelled");
+                                                                        }
+                                                                      }];
   g_keep_alive = new ScopedKeepAlive(KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
   g_ready = true;
   NSArray<void (^)(void)>* blocks = g_ready_blocks;
@@ -2306,6 +3400,19 @@ bool HandleDebugMethod(content::WebContents* contents,
         },
         browser->GetWeakPtr()));
     result->Set("closing", true);
+    return true;
+  }
+  if (method == "Lan.debugCrashGpu") {
+    // Ends the GPU process as a crash does; three in a row and Chromium draws on the CPU (graphics_fallback.h, #2637).
+    // Answers with the process, so a scenario can wait for the next one, or nothing between two of them.
+    for (content::BrowserChildProcessHostIterator it(content::PROCESS_TYPE_GPU); !it.Done(); ++it) {
+      const base::Process& process = it.GetProcess();
+      if (process.IsValid()) {
+        result->Set("ended", static_cast<int>(process.Pid()));
+        kill(process.Pid(), SIGKILL);
+        break;
+      }
+    }
     return true;
   }
   if (method == "Lan.debugSystemPermission") {
@@ -2373,8 +3480,9 @@ bool HandleDebugMethod(content::WebContents* contents,
 
 #pragma mark - LanBrowser
 
-// Check the target profile before asking Chrome to uninstall. A toolbar menu can refer to an extension in a
-// different profile, and Chrome's uninstall CHECK rejects nonexistent extensions (extension-remove-other-profile.scenario).
+// Chrome CHECKs an uninstall of an extension the profile doesn't have ("callers should not send us nonexistent
+// extensions"), so a Remove that reached a profile without it crashed Lan (crash-extension-remove-other-profile).
+// Like Chrome's own callers, look it up first: a profile without it has nothing to remove.
 static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* extensionID) {
   const std::string id = base::SysNSStringToUTF8(extensionID);
   if (!extensions::ExtensionRegistry::Get(context)->GetInstalledExtension(id)) {
@@ -2389,6 +3497,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   NSView* _container;
   // The page's empty document draws in Arc's canvas colour until it first draws something of its own (#712).
   BOOL _canvasBase;
+  // While a page left by a navigation hands over to the next one, until the next draws: the colour of the page left
+  // (handoverColor), shown instead of Arc's canvas (#2070).
+  std::optional<SkColor> _gapColor;
   raw_ptr<content::WebContents> _contents;
   std::unique_ptr<PageObserver> _observer;
   std::unique_ptr<DevToolsFrontendObserver> _devToolsFrontend;
@@ -2428,11 +3539,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   NSWindow* _devToolsHost;
   // The frontend's view, wherever the app put it (its window, or a card while docked).
   NSView* __weak _devToolsFrontendView;
-  // A hidden page renders while never on screen, as the CEF bridge's windowless page did.
+  // An agent page (MCP) renders while never on screen.
   base::ScopedClosureRunner _agentCapture;
-  // The identifiers of the document-start scripts installed in the page, and the generation they're from (#845).
-  NSMutableArray<NSString*>* _documentStartIdentifiers;
-  NSUInteger _documentStartGeneration;
+  std::string _agentCleanSessionKey;
   // The download the agent asked for (startAgentDownload:…); anything else the site starts is cancelled.
   BOOL _agentDownloadActive;
   BOOL _agentDownloadCancelled;
@@ -2463,9 +3572,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 }
 
 - (instancetype)initAgentWithURL:(NSString*)url profilePath:(NSString*)profilePath {
-  self = [self initWithFrame:NSMakeRect(0, 0, 1280, 800) url:url delegate:nil incognito:NO profilePath:profilePath history:nil];
+  // Set before initWithFrame: so synchronous profile hits apply agent muting and capturer setup in contentsCreated:.
   _isAgent = YES;
-  return self;
+  return [self initWithFrame:NSMakeRect(0, 0, 1280, 800) url:url delegate:nil incognito:NO profilePath:profilePath history:nil];
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -2488,7 +3597,8 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
                     incognito:(BOOL)incognito
                   profilePath:(NSString*)profilePath
                   duplicating:(LanBrowser*)source {
-  // An already loaded profile creates the new contents inside the designated initializer.
+  // Set before the designated init: it makes the page itself when the profile is already loaded
+  // (createPageInProfile:), which is where the source's state is copied.
   _duplicateSource = source;
   return [self initWithFrame:frame url:url delegate:delegate incognito:incognito profilePath:profilePath history:nil];
 }
@@ -2512,7 +3622,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   _container = [[LanPageContainerView alloc] initWithFrame:frame];
   _container.wantsLayer = YES;
   _container.autoresizesSubviews = YES;
-  // The address it was asked for, until the page reports its own (as CEF does).
+  // The address it was asked for, until the page reports its own.
   _currentURL = url ?: @"";
   _currentTitle = @"";
   ++g_live_browsers;
@@ -2522,12 +3632,13 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     return self;
   }
   _pendingURL = [url copy];
-  // Quitting: Chrome is tearing down (its profile manager may be gone); the page is never made, as with CEF.
+  // Quitting: Chrome is tearing down (its profile manager may be gone); the page is never made.
   if (g_quit.IsClosing() || !g_browser_process || !g_browser_process->profile_manager()) {
     return self;
   }
   ProfileManager* profiles = g_browser_process->profile_manager();
-  base::FilePath dir = ProfileDir(_profilePath);
+  _agentCleanSessionKey = _isAgent ? AgentCleanSessionKey(_profilePath) : "";
+  base::FilePath dir = _agentCleanSessionKey.empty() ? ProfileDir(_profilePath) : AgentCleanBaseDir();
   if (Profile* profile = profiles->GetProfileByPath(dir)) {
     [self createPageInProfile:profile];
   } else {
@@ -2553,7 +3664,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   if (_isClosed || g_quit.IsClosing()) {
     return;
   }
-  if (_isIncognito) {
+  if (!_agentCleanSessionKey.empty()) {
+    profile = AgentCleanProfile(profile->GetOriginalProfile(), _agentCleanSessionKey);
+  } else if (_isIncognito) {
     profile = profile->GetPrimaryOTRProfile(/*create_if_needed=*/true);
   }
   // Until a page is first shown, Chromium keeps the visibility it was made with, whatever Lan's container
@@ -2567,20 +3680,23 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     _spareContents = content::WebContents::Create(params);
     [self applySpareCanvas];
     [SparePages() addObject:self];
-    // Made: a tab can take it (SparePages.take), as the CEF bridge reports a spare once its browser exists.
+    // Made: a tab can take it (SparePages.take).
     _isCreated = YES;
     return;
   }
   std::unique_ptr<content::WebContents> made = content::WebContents::Create(params);
   LanBrowser* source = _duplicateSource;
   _duplicateSource = nil;
-  // Only copy a live page in the same profile (including its private browsing context).
-  // During profile startup the original tab can close or navigate. In that case load the requested URL.
-  if (source && source->_contents && source->_contents->GetBrowserContext() == profile &&
-      source->_contents->GetLastCommittedURL() == GURL(UTF8(_pendingURL))) {
-    // CopyStateFrom clones both navigation entries and the session storage namespaces.
-    made->GetController().CopyStateFrom(&source->_contents->GetController(), /*needs_reload=*/true);
-    _pendingURL = nil;
+  if (source && source->_contents && source->_contents->GetBrowserContext() == profile) {
+    if (source->_contents->GetLastCommittedURL() == GURL(UTF8(_pendingURL))) {
+      // As in WebContentsImpl::Clone, CopyStateFrom clones each session storage namespace
+      // independently. Keep Lan's initial visibility and install the copy before any load.
+      made->GetController().CopyStateFrom(&source->_contents->GetController(), /*needs_reload=*/true);
+      _pendingURL = nil;
+    } else {
+      // A Peek for a link that would have loaded in `source`: what the site kept for the tab, not its history (#2322).
+      made->GetController().LanCopySessionStorageFrom(&source->_contents->GetController());
+    }
   }
   [self applyCanvasBaseTo:made.get()];
   if (_sidePanel) {
@@ -2610,8 +3726,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     _pendingHistory = nil;
     std::string error;
     int count = lan::RestorePageHistory(contents, UTF8(history[@"history"]), [history[@"index"] intValue], &error);
-    // Told a moment later, as the CEF bridge does: this can run while the page is still being made, before the
-    // app knows which tab it is.
+    // Told a moment later: this can run while the page is still being made, before the app knows which tab it is.
     NSString* failure = count > 0 ? nil : (error.empty() ? @"nothing restored" : NS(error));
     __weak LanBrowser* weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2642,6 +3757,11 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
 // Chrome's active tab follows the page Lan focuses, so extensions see the tab the user is on. A page Lan hosts
 // is never attached to Chrome's window (lan_hosted_page.h), so this moves nothing.
 - (void)makeChromeActiveTab {
+  // An extension's side panel is no tab in Chrome: a click in it leaves the page beside it active, which is the tab
+  // the panel's extension acts on (Muse from Meta's "Let Muse control this tab", GitHub #1182).
+  if (_sidePanel) {
+    return;
+  }
   PageHost* host = _contents ? HostOf(_contents) : nullptr;
   if (!host) {
     return;
@@ -2654,69 +3774,25 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   host->FollowWindow(_container.window);
   if (!_isAgent) {
     LastPages()[_contents->GetBrowserContext()] = self;
+    // Chrome's current window for an extension (chrome.tabs.create without a window, windows.getCurrent,
+    // windows.onFocusChanged) is the browser activated last, and Chrome's windows here never activate: the page's host
+    // goes first, so an extension allowed in incognito opens a tab from an incognito page there, as in Chrome
+    // (Imagus Reborn's O, GitHub #1066). Only when it isn't first already, so observers hear a real change.
+    // As Chrome's own window would: the page host shown before resigns, then this one becomes active (an active one
+    // only reorders when it becomes active again).
+    BrowserWindowInterface* own = host->browser();
+    BrowserWindowInterface* last = GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
+    if (own && last != own) {
+      if (last && IsHost(last)) {
+        BrowserActiveStateManager::From(last)->DidBecomeInactive();
+      }
+      BrowserActiveStateManager* state = BrowserActiveStateManager::From(own);
+      if (state->IsActive()) {
+        state->DidBecomeInactive();
+      }
+      state->DidBecomeActive();
+    }
   }
-}
-
-// Lan's scripts in every frame before the page's own (PageScript.swift), as the CEF bridge installed them: the
-// page agent runs new-document scripts only while its domain is enabled. Protocol messages run in order, so
-// they are in before the page's first load.
-- (void)installDocumentStartScripts {
-  _documentStartGeneration = g_document_start_generation;
-  if (!_documentStartIdentifiers) {
-    _documentStartIdentifiers = [NSMutableArray array];
-  }
-  if (!g_document_start_params.count) {
-    return;
-  }
-  [self sendDevToolsMethod:@"Page.enable" params:@"{}" completion:^(NSString*, NSString*) {}];
-  NSUInteger generation = _documentStartGeneration;
-  LanBrowser* __weak weakSelf = self;
-  for (NSString* params in g_document_start_params) {
-    [self sendDevToolsMethod:@"Page.addScriptToEvaluateOnNewDocument"
-                      params:params
-                  completion:^(NSString* result, NSString* error) {
-                    if (error) {
-                      NSLog(@"Lan: document start script not installed: %@", error);
-                      return;
-                    }
-                    [weakSelf keepDocumentStartScript:result generation:generation];
-                  }];
-  }
-}
-
-// An installed script's identifier, kept to take it out again; one from an older generation goes at once.
-- (void)keepDocumentStartScript:(NSString*)result generation:(NSUInteger)generation {
-  NSData* data = [result dataUsingEncoding:NSUTF8StringEncoding];
-  NSDictionary* json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-  NSString* identifier = [json isKindOfClass:[NSDictionary class]] ? json[@"identifier"] : nil;
-  if (![identifier isKindOfClass:[NSString class]]) {
-    return;
-  }
-  if (generation != _documentStartGeneration) {
-    [self removeDocumentStartScript:identifier];
-    return;
-  }
-  [_documentStartIdentifiers addObject:identifier];
-}
-
-- (void)removeDocumentStartScript:(NSString*)identifier {
-  NSString* params = JSONString(@{@"identifier" : identifier});
-  [self sendDevToolsMethod:@"Page.removeScriptToEvaluateOnNewDocument"
-                    params:params
-                completion:^(NSString*, NSString*) {}];
-}
-
-// setDocumentStartScript: again (the filter lists' scriptlets changed, a site was paused; #845): the page's next
-// document runs the new scripts instead of the ones it was made with.
-- (void)refreshDocumentStartScripts {
-  if (!_contents || _documentStartGeneration == g_document_start_generation) {
-    return;
-  }
-  for (NSString* identifier in _documentStartIdentifiers) {
-    [self removeDocumentStartScript:identifier];
-  }
-  [_documentStartIdentifiers removeAllObjects];
-  [self installDocumentStartScripts];
 }
 
 - (void)contentsCreated:(content::WebContents*)contents {
@@ -2737,8 +3813,9 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     SetTabAudioMuted(contents, true, TabMutedReason::kAudioIndicator, std::string());
   }
   if (_isAgent) {
+    // stay_hidden=false keeps off-screen rendering active without holding a macOS display-sleep assertion while idle.
     _agentCapture = contents->IncrementCapturerCount(gfx::Size(1280, 800), /*stay_hidden=*/false,
-                                                     /*stay_awake=*/true, /*is_activity=*/false);
+                                                     /*stay_awake=*/false, /*is_activity=*/false);
   }
   // What the page did before Lan watched it (its first load starts inside AddAndReturnTabAt).
   [self pageAddressChanged];
@@ -2748,17 +3825,25 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   page.frame = _container.bounds;
   page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   [_container addSubview:page];
+  // Its layer has no delegate, so Core Animation cross-fades the whole page area for a quarter of a second whenever a
+  // page view goes in or out: Chromium takes a page out of the back/forward cache a moment after a later link, with
+  // the page on screen fading as it did (GitHub #2332).
+  page.layer.actions = @{@"sublayers" : NSNull.null};
   // A page made hidden (a background tab: a ⌘-click, a restored tab) gets a hidden view from Chrome
   // (WebContentsViewMac::CreateView), and Chrome's view host unhides it when it attaches the page. Lan's
   // pages never attach there (lan_hosted_page.h), so Lan unhides it: the page is shown and hidden with
   // Lan's container. Left hidden, such a tab stayed black whenever it was shown (0.1.44).
   page.hidden = NO;
   [self applyPageCanvasTo:contents->GetRenderWidgetHostView()];
-  [self installDocumentStartScripts];
   __weak LanBrowser* weakSelf = self;
-  lan::WatchMediaSession(contents, ^(NSInteger state, bool controllable) {
-    [weakSelf pageMediaSession:(LanMediaSessionState)state controllable:controllable];
-  });
+  lan::WatchMediaSession(
+      contents,
+      ^(NSInteger state, bool controllable) {
+        [weakSelf pageMediaSession:(LanMediaSessionState)state controllable:controllable];
+      },
+      ^{
+        [weakSelf pageMediaSessionCall];
+      });
   if (_pendingFocus) {
     _pendingFocus = NO;
     [self setFocused:YES];
@@ -2787,14 +3872,49 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     [_delegate browser:self didChangeCommittedLoad:NO];
   }
   [self pageAddressChanged];
+  [self beginHandover];
   // A new page: its colour isn't known until it reports one (LanBrowser.pageCanvasColor shows meanwhile).
   if ([_delegate respondsToSelector:@selector(browser:didReportBackgroundColor:)]) {
     [_delegate browser:self didReportBackgroundColor:@""];
   }
 }
 
-// The address the page shows (Chrome's visible URL: a typed address as its load starts), as CEF's
-// OnAddressChange reports it.
+// A navigation leaves the page on screen for another document. Until the next page first draws (pageFirstPaint), the
+// page area and the next page's empty document show the colour of the page left (handoverColor, LanCore's
+// PageHandover), not Arc's canvas or Chromium's white: a link from a light site to a dark one showed a white frame
+// first (#2070). Set as the navigation starts, before Chrome makes the next site's page, which takes the base colour
+// as it is made (RenderViewHostImpl::CreateRenderView); the page left has that colour already. The view the page
+// left is on gets it too: Chromium copies its colour to the next page's view (TakeFallbackContentFrom). A tab's
+// first page keeps the canvas (no colour yet).
+- (void)beginHandover {
+  std::optional<SkColor> color = ColorFromHex(self.handoverColor);
+  if (!color || !_contents) {
+    return;
+  }
+  _gapColor = color;
+  _canvasBase = YES;
+  _contents->SetPageBaseBackgroundColor(*color);
+  [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
+}
+// The next page's own view (another site's, made for it) before it commits.
+- (void)pageReadyToCommit:(content::NavigationHandle*)handle {
+  if (_gapColor) {
+    if (content::RenderFrameHost* next = handle->GetRenderFrameHost()) {
+      [self applyPageCanvasTo:next->GetView()];
+    }
+  }
+}
+// A navigation that left nothing (a download, a 204, one stopped or replaced): the page stays, with its own base.
+- (void)endHandover {
+  if (_gapColor && _contents && !_contents->IsBeingDestroyed()) {
+    _gapColor.reset();
+    _canvasBase = NO;
+    _contents->SetPageBaseBackgroundColor(std::nullopt);
+    [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
+  }
+}
+
+// The address the page shows (Chrome's visible URL: a typed address as its load starts).
 - (void)pageAddressChanged {
   if (!_contents) {
     return;
@@ -2810,13 +3930,17 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
-// During ~WebContentsImpl, FrameTree::Shutdown ends unfinished navigation after DetachDelegate disconnects the
-// page's widget. Reporting a completed load then made the toolbar sample the page colour (#629), reaching
-// VisibleTimeRequestTrigger::TakeRequest after the view was gone. Let browserDidClose be the next notification
-// to the app (page-closes-while-loading.scenario).
+// A page being torn down (~WebContentsImpl) ends its unfinished navigation from FrameTree::Shutdown, after its view's
+// widget let go of the page (DetachDelegate). That is no finished navigation and no end of loading for the tab: the
+// app took it for a page that had loaded, and the toolbar's colour (#629) took a screenshot of it, which ended in
+// VisibleTimeRequestTrigger::TakeRequest on the page that was gone (crash-page-closed-while-loading). Nothing about
+// such a page reaches the app; browserDidClose follows.
 - (void)pageFinishedNavigation:(content::NavigationHandle*)handle {
   if (_contents && _contents->IsBeingDestroyed()) {
     return;
+  }
+  if (_contents && !handle->HasCommitted() && !handle->IsSameDocument() && !_contents->GetController().GetPendingEntry()) {
+    [self endHandover];
   }
   if (handle->HasCommitted()) {
     if (!handle->IsSameDocument() && !_hasCommittedLoad) {
@@ -2825,8 +3949,19 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
         [_delegate browser:self didChangeCommittedLoad:YES];
       }
     }
+    if (handle->IsSameDocument() && [_delegate respondsToSelector:@selector(browser:didNavigateWithinPageToURL:replaced:)]) {
+      [_delegate browser:self didNavigateWithinPageToURL:NS(handle->GetURL().spec()) replaced:handle->DidReplaceEntry()];
+    }
   }
   [self pageAddressChanged];
+  // Back or Forward to an entry that already has its title sends no TitleWasSet (a page from the back/forward
+  // cache, or one that sets the same title again), so the tab kept the title of the page it left. After the
+  // address, so the title goes with the page it belongs to. A new entry has no title yet: GetTitle() would give
+  // its address until the page sets one.
+  content::NavigationEntry* entry = _contents ? _contents->GetController().GetLastCommittedEntry() : nullptr;
+  if (handle->HasCommitted() && entry && !entry->GetTitle().empty()) {
+    [self pageTitleChanged];
+  }
   int error = handle->GetNetErrorCode();
   if (error != net::OK && error != net::ERR_ABORTED) {
     [self pageProcessEvent:@"loadError" detail:[NSString stringWithFormat:@"%d", error] url:handle->GetURL()];
@@ -2890,6 +4025,13 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
+// The call's microphone, camera or call actions changed (#1054): the sidebar player's card reads them again.
+- (void)pageMediaSessionCall {
+  if ([_delegate respondsToSelector:@selector(browserDidChangeMediaSessionCall:)]) {
+    [_delegate browserDidChangeMediaSessionCall:self];
+  }
+}
+
 - (BOOL)reportsMediaSession {
   return YES;
 }
@@ -2935,7 +4077,7 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   }
 }
 
-// The Picture in Picture video's time, from the page's media session (the CEF bridge's script sent "time:").
+// The Picture in Picture video's time, from the page's media session.
 - (void)pagePictureInPictureTime {
   double position = 0;
   double duration = 0;
@@ -3171,6 +4313,49 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }));
 }
 
+// Scenarios: what Chrome does to the tab's DevTools host when a prerendered page is shown there
+// (devtools_instrumentation::WillSwapFrameTreeNode), which Lan's own session keeps Chrome from doing in its tabs.
+- (void)disconnectDevToolsHost:(void (^)(NSString*))completion {
+  if (!_contents) {
+    completion(@"no page");
+    return;
+  }
+  lan::DisconnectPageHost(_contents.get(), completion);
+}
+
+// What HungRendererDialogView::ForceCrashHungRenderer does before it ends the process.
+- (void)dumpHungPage:(void (^)(BOOL found))completion {
+  content::RenderProcessHost* host = _contents ? _contents->GetPrimaryMainFrame()->GetProcess() : nullptr;
+  if (!host || !host->GetProcess().IsValid()) {
+    completion(NO);
+    return;
+  }
+  CrashDumpHungChildProcess(host->GetProcess().Handle());
+  completion(YES);
+}
+
+// A prerendered page shown in the tab came with its own DevTools host, and Chrome took the page away from the host
+// Lan's session was on (crash-page-enable-no-host): drop the stale session so the next CDP call attaches to the new
+// host. Document-start scripts already ran natively in the prerendered renderer.
+- (void)pagePrimaryPageChanged {
+  // An extension's page gets no document-start scripts: the renderer can't tell the one in a tab from the extension's
+  // background page or popup. In a tab it takes the isolated one here, as tab sleeping asks it for typed text.
+  if (g_isolated_start_script.length && _contents &&
+      _contents->GetLastCommittedURL().SchemeIs(extensions::kExtensionScheme)) {
+    [self evaluateLanScript:g_isolated_start_script
+                inMainWorld:NO
+               awaitPromise:NO
+                userGesture:NO
+                wantsResult:NO
+                 completion:^(NSString*, NSString*) {}];
+  }
+  if (!_session || !_session->LostItsPage()) {
+    return;
+  }
+  NSLog(@"Lan: the page's DevTools host changed (a prerendered page was shown): a new session");
+  _session.reset();
+}
+
 - (void)pageDestroyed {
   _closedByPage = !_closeRequested && !g_quit.IsClosing();
   _session.reset();
@@ -3265,8 +4450,10 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
   _filterWaitingURL = nil;
   params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  // A page a link opened (a Peek's, a Little Window's): it loads as the link's own new tab would (#2103, #2609).
+  TakeLink(_contents, params);
   // A new navigation, counted before Chrome ends the load still under way (which tells the app the page stopped
-  // loading) and then starts this one: the app sees the new navigation's number first, as the CEF bridge has it.
+  // loading) and then starts this one: the app sees the new navigation's number first.
   ++_navigationStarts;
   _startCounted = YES;
   _contents->GetController().LoadURLWithParams(params);
@@ -3312,8 +4499,8 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-// As CEF's SetFocus: the page's window becomes key (so a command bar panel that was key closes), then the
-// page takes the keys. A page not made yet takes them once it is.
+// The page's window becomes key (so a command bar panel that was key closes), then the page takes the keys. A page
+// not made yet takes them once it is.
 - (void)setFocused:(BOOL)focused {
   if (!focused) {
     return;
@@ -3360,6 +4547,20 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   return _contents && _contents->IsAudioMuted();
 }
 
+- (void)handToUser {
+  if (!_isAgent) {
+    return;
+  }
+  // Whatever the agent was saving stops: what the page saves from now on goes to the user's Downloads.
+  [self cancelAgentDownload];
+  _isAgent = NO;
+  // The page renders as any tab's does: shown and hidden with Lan's container, not kept drawing off screen.
+  _agentCapture.RunAndReset();
+  if (_contents && !_audioMuted) {
+    SetTabAudioMuted(_contents, false, TabMutedReason::kAudioIndicator, std::string());
+  }
+}
+
 - (void)executeJavaScript:(NSString*)script {
   // Not yet: Lan's own world for its scripts. ExecuteJavaScript only runs on chrome:// pages; this one has
   // no such limit (Chrome's name for it says tests).
@@ -3383,17 +4584,17 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     return;
   }
   // Closed as Chrome's ⌘W closes a tab (TabStripModel::CloseWebContentsAt): the page's beforeunload, pagehide and
-  // unload run first, then Chrome deletes it. Discord writes its sign-in back to localStorage on beforeunload
-  // (it takes it out while it thinks DevTools are open, which Lan's sidebar makes it think), and the forced close
-  // this replaced (no handlers, as CEF's CloseBrowser(true)) signed it out on every close (#705). It never asks
-  // "Leave site?", as Arc's tabs never do: the page is marked, and patches/lan-close-without-asking.patch answers
-  // Leave for it. Chrome's own timeouts end a page that hangs in its handlers; one still there after
-  // kCloseGiveUp is deleted outright. Deleting the page closes its DevTools too. Start closing on the next turn,
-  // as CEF did. A hidden page's owner can close it from a navigation callback. In 0.1.44 ~WebContentsImpl stopped
-  // the process if deletion interrupted observer notification (hidden-page-closes-in-callback.scenario).
+  // unload run first, then Chrome deletes it. Discord writes its sign-in back to localStorage on beforeunload (it
+  // takes it out while it thinks DevTools are open, which Lan's sidebar makes it think), and the forced close this
+  // replaced (no handlers) signed it out on every close (#705). It never asks "Leave site?", as Arc's tabs never do:
+  // the page is marked, and patches/lan-close-without-asking.patch answers Leave for it. Chrome's own timeouts end a
+  // page that hangs in its handlers; one still there after kCloseGiveUp is deleted outright. Deleting the page closes
+  // its DevTools too. It starts on the next turn: close can come from inside the page's own callbacks (a hidden page
+  // that answers from its navigation, and its owner closes it), and Chrome stops when a page is deleted while it
+  // tells its observers something (~WebContentsImpl, 0.1.44 crash reports).
   _contents->SetUserData(&kClosingWithoutAsking, std::make_unique<base::SupportsUserData::Data>());
   // This page stays until its contents go (pageDestroyed): the observer holds it weakly, and a page nobody
-  // sees (such as an Easel's live page) is let go by its owner as it
+  // sees (MCP's windowless tab, an Easel's live page, Instant Links' search) is let go by its owner as it
   // closes it, so the page was gone when Chrome deleted the contents and was never counted closed (#984).
   // Kept past the give-up below, by which time the contents are deleted either way.
   LanBrowser* closing = self;
@@ -3497,13 +4698,13 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-// Whether a download in a hidden page was explicitly requested (the rest are cancelled).
+// Whether a download in this agent page is the one its agent asked for (the rest are cancelled).
 - (bool)agentDownloadTakes:(download::DownloadItem*)item {
   return !_agentFinishedDownloads.count(item->GetId()) && !_agentDownloadCancelled && _agentDownloadActive &&
          item->GetOriginalUrl() == _agentDownloadURL && (!_agentDownloadID || _agentDownloadID == item->GetId());
 }
 
-// Whether a download was explicitly requested for this hidden page, cancelled or not: a cancel that came before Chromium made
+// Whether a download is the one this agent page asked for, cancelled or not: a cancel that came before Chromium made
 // the item (the server hadn't answered yet) leaves it this page's to cancel and report, or the page never became free
 // to start the next one (#985).
 - (bool)agentDownloadIsOurs:(download::DownloadItem*)item {
@@ -3584,11 +4785,12 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   if (!_contents) {
     return NO;
   }
-  auto it = Hosts().find(Profile::FromBrowserContext(_contents->GetBrowserContext()));
-  if (it == Hosts().end() || IsClosing(it->second->browser())) {
+  // The page's own host: a window an extension opened holds its pages (GitHub #1269).
+  PageHost* host = HostOf(_contents);
+  if (!host || IsClosing(host->browser())) {
     return NO;
   }
-  ExclusiveAccessManager* manager = ExclusiveAccessManager::From(it->second->browser());
+  ExclusiveAccessManager* manager = ExclusiveAccessManager::From(host->browser());
   KeyboardLockController* lock = manager ? manager->keyboard_lock_controller() : nullptr;
   return lock && lock->exclusive_access_tab() == _contents && lock->RequiresPressAndHoldEscToExit();
 }
@@ -3643,7 +4845,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 }
 
 // Chrome made the page's DevTools window: its frontend moves into a borderless window of Lan's, which the app
-// docks in the page's card (as the CEF bridge's hidden window was).
+// docks in the page's card.
 - (void)devToolsOpened:(BrowserWindowInterface*)devtools {
   DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(devtools);
   content::WebContents* frontend = window ? window->GetDevToolsWebContents().get() : nullptr;
@@ -3684,6 +4886,11 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   _devToolsFrontendView = nil;
   [_devToolsHost.parentWindow removeChildWindow:_devToolsHost];
   [_devToolsHost orderOut:nil];
+  if (_devToolsHost) {
+    static_cast<LanDevToolsHostWindow*>(_devToolsHost).page = nil;
+    [_devToolsHost close];
+    _devToolsHost = nil;
+  }
   [_delegate browserDidCloseDevTools:self];
 }
 
@@ -3817,7 +5024,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-// The system print dialog, as CEF's Print: Chrome's print preview would hang off its never-shown window.
+// The system print dialog: Chrome's print preview would hang off its never-shown window.
 - (void)print {
   if (_contents) {
     printing::StartPrint(_contents, /*print_preview_disabled=*/true, /*has_selection=*/false);
@@ -3966,6 +5173,20 @@ static extensions::MenuItem* LanFindMenuItem(const extensions::MenuItem::OwnedLi
 }
 // "Always allow <origin> to open links of this type": kept in the page's profile as Chrome's external protocol dialog
 // keeps it (protocol_handler.allowed_origin_protocol_pairs), so that origin opens the app without asking (#785).
+- (void)prepareAppInstall:(void (^)(NSDictionary<NSString*, id>*))completion {
+  if (!_contents || !g_ready || g_quit.IsClosing()) {
+    completion(nil);
+    return;
+  }
+  lan::PrepareWebAppInstall(_contents, completion);
+}
+- (void)finishAppInstallNamed:(NSString*)name completion:(void (^)(NSString*))completion {
+  if (!_contents || g_quit.IsClosing()) {
+    completion(nil);
+    return;
+  }
+  lan::FinishWebAppInstall(_contents, name, completion);
+}
 - (void)allowAppLinkScheme:(NSString*)scheme fromOrigin:(NSString*)origin {
   url::Origin allowed = url::Origin::Create(GURL(base::SysNSStringToUTF8(origin)));
   if (!_contents || allowed.opaque() || !ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(&allowed)) {
@@ -4068,7 +5289,7 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
 // 22 Nov). Only the colour before a frame: a page that paints nothing still paints white, as in Arc.
 - (void)applyPageCanvasTo:(content::RenderWidgetHostView*)view {
   if (view) {
-    view->SetBackgroundColor(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE);
+    view->SetBackgroundColor(_gapColor.value_or(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE));
   }
 }
 // A new page draws its empty document before its first page commits, and that frame stays on screen until the page
@@ -4081,7 +5302,7 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   if (!contents) {
     return;
   }
-  contents->SetPageBaseBackgroundColor(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE);
+  contents->SetPageBaseBackgroundColor(_gapColor.value_or(PagesAreDark() ? SK_ColorBLACK : SK_ColorWHITE));
   [self applyPageCanvasTo:contents->GetRenderWidgetHostView()];
   _canvasBase = YES;
 }
@@ -4094,6 +5315,7 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
 - (void)pageFirstPaint {
   if (_canvasBase && _contents && !_contents->IsBeingDestroyed()) {
     _canvasBase = NO;
+    _gapColor.reset();
     _contents->SetPageBaseBackgroundColor(std::nullopt);
     [self applyPageCanvasTo:_contents->GetRenderWidgetHostView()];
   }
@@ -4103,6 +5325,191 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   if (_canvasBase) {
     [self applyCanvasBaseTo:contents];
   }
+}
+// The page's picture as it is on screen, copied straight from the frame its compositor drew last. No DevTools session,
+// nothing drawn again or emulated on the live page, no PNG or JPEG: Page.captureScreenshot has the page draw a frame,
+// reads all of it at full size and encodes it, twice a load, for a few pixels of toolbar colour and a thumbnail
+// (GitHub #2230).
+- (content::RenderWidgetHostView*)viewWithPicture {
+  if (!_contents || _contents->IsBeingDestroyed()) {
+    return nullptr;
+  }
+  content::RenderWidgetHostView* view = _contents->GetRenderWidgetHostView();
+  // A hidden page's compositor is emptied a second after the hide (lan-page-picture.patch), and its view can still
+  // name a surface then: no picture rather than an old or empty one.
+  return view && view->IsShowing() && view->IsSurfaceAvailableForCopy() ? view : nullptr;
+}
+- (NSSize)pictureSize {
+  content::RenderWidgetHostView* view = [self viewWithPicture];
+  return view ? NSSizeFromCGSize(view->GetViewBounds().size().ToCGSize()) : NSZeroSize;
+}
+- (void)copyPictureInRect:(NSRect)rect
+                   pixels:(NSSize)pixels
+               completion:(void (^)(CGImageRef _Nullable))completion {
+  content::RenderWidgetHostView* view = [self viewWithPicture];
+  gfx::Rect area = gfx::ToEnclosingRect(gfx::RectF(rect));
+  if (view) {
+    area.Intersect(gfx::Rect(view->GetViewBounds().size()));
+  }
+  // An empty rect means the whole surface to CopyFromSurface, so one outside the page is refused here.
+  if (!view || area.IsEmpty()) {
+    completion(nil);
+    return;
+  }
+  view->CopyFromSurface(
+      area, gfx::ToRoundedSize(gfx::SizeF(pixels.width, pixels.height)), base::Seconds(2),
+      base::BindPostTaskToCurrentDefault(base::BindOnce(
+          [](void (^done)(CGImageRef), const content::CopyFromSurfaceResult& result) {
+            // A page closed or gone while it was copied, a view with no frame, and a GPU that took too long all end
+            // here with no bitmap.
+            if (!result.has_value() || result->bitmap.drawsNothing()) {
+              done(nil);
+              return;
+            }
+            // The bitmap's own bytes, tagged with its colour space (sRGB when it has none). The rep owns the image.
+            NSBitmapImageRep* rep __attribute__((objc_precise_lifetime)) =
+                skia::SkBitmapToNSBitmapImageRep(result->bitmap);
+            done(rep.CGImage);
+          },
+          [completion copy])));
+}
+static bool ParseHexRGB(std::string_view hex, uint8_t& r, uint8_t& g, uint8_t& b) {
+  if (hex.size() != 7 || hex[0] != '#') {
+    return false;
+  }
+  auto digit = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  int v[6];
+  for (int i = 0; i < 6; ++i) {
+    v[i] = digit(hex[i + 1]);
+    if (v[i] < 0) return false;
+  }
+  r = static_cast<uint8_t>((v[0] << 4) | v[1]);
+  g = static_cast<uint8_t>((v[2] << 4) | v[3]);
+  b = static_cast<uint8_t>((v[4] << 4) | v[5]);
+  return true;
+}
+
+// The bitmap's pixels as 8-bit sRGB, converted by macOS and not by Skia's readPixels: a frame comes in the screen's own
+// colours, where a dark #0D1117 lies between two steps, and Skia rounded it to #0D1116. The app compares these with
+// colours macOS converted (the page's canvas, a screenshot's corner).
+static bool ReadBitmapSRGB(const SkBitmap& bitmap, std::vector<uint8_t>& rgba) {
+  const int w = bitmap.width();
+  const int h = bitmap.height();
+  if (w <= 0 || h <= 0 || bitmap.drawsNothing()) {
+    return false;
+  }
+  base::apple::ScopedCFTypeRef<CGImageRef> image(SkCreateCGImageRef(bitmap));
+  base::apple::ScopedCFTypeRef<CGColorSpaceRef> srgb(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+  const size_t row_bytes = static_cast<size_t>(w) * 4;
+  rgba.assign(row_bytes * static_cast<size_t>(h), 0);
+  base::apple::ScopedCFTypeRef<CGContextRef> context(CGBitmapContextCreate(
+      rgba.data(), w, h, 8, row_bytes, srgb.get(), static_cast<uint32_t>(kCGImageAlphaNoneSkipLast)));
+  if (!image || !context) {
+    return false;
+  }
+  CGContextDrawImage(context.get(), CGRectMake(0, 0, w, h), image.get());
+  return true;
+}
+
+static bool MeanHexFromBitmap(const SkBitmap& bitmap, uint8_t& out_r, uint8_t& out_g, uint8_t& out_b) {
+  std::vector<uint8_t> rgba;
+  if (!ReadBitmapSRGB(bitmap, rgba) || rgba.size() < 4) {
+    return false;
+  }
+  const size_t n = rgba.size() / 4;
+  uint64_t sr = 0, sg = 0, sb = 0;
+  for (size_t i = 0; i < n; ++i) {
+    sr += rgba[i * 4];
+    sg += rgba[i * 4 + 1];
+    sb += rgba[i * 4 + 2];
+  }
+  out_r = static_cast<uint8_t>((sr + n / 2) / n);
+  out_g = static_cast<uint8_t>((sg + n / 2) / n);
+  out_b = static_cast<uint8_t>((sb + n / 2) / n);
+  return true;
+}
+
+static bool BitmapHasNonCanvasPixel(const SkBitmap& bitmap, uint8_t cr, uint8_t cg, uint8_t cb) {
+  std::vector<uint8_t> rgba;
+  if (!ReadBitmapSRGB(bitmap, rgba) || rgba.size() < 4) {
+    return false;
+  }
+  const size_t n = rgba.size() / 4;
+  for (size_t i = 0; i < n; ++i) {
+    if (rgba[i * 4] != cr || rgba[i * 4 + 1] != cg || rgba[i * 4 + 2] != cb) {
+      return true;
+    }
+  }
+  return false;
+}
+
+- (void)sampleToolbarInRect:(NSRect)cornerRect
+               overviewRect:(NSRect)overviewRect
+             overviewPixels:(NSSize)overviewPixels
+                  canvasHex:(NSString*)canvasHex
+                 completion:(void (^)(NSString* _Nullable, BOOL))completion {
+  content::RenderWidgetHostView* view = [self viewWithPicture];
+  gfx::Rect area = gfx::ToEnclosingRect(gfx::RectF(cornerRect));
+  gfx::Rect viewBounds;
+  if (view) {
+    viewBounds = gfx::Rect(view->GetViewBounds().size());
+    area.Intersect(viewBounds);
+  }
+  if (!view || area.IsEmpty()) {
+    completion(nil, NO);
+    return;
+  }
+  gfx::Rect overviewArea = gfx::ToEnclosingRect(gfx::RectF(overviewRect));
+  overviewArea.Intersect(viewBounds);
+  const gfx::Size overviewSize = gfx::ToRoundedSize(gfx::SizeF(overviewPixels.width, overviewPixels.height));
+  const std::string canvasStr = UTF8(canvasHex);
+  LanBrowser* __weak weakSelf = self;
+  void (^done)(NSString*, BOOL) = [completion copy];
+  view->CopyFromSurface(
+      area, gfx::Size(), base::Seconds(2),
+      base::BindPostTaskToCurrentDefault(base::BindOnce(
+          [](LanBrowser* __weak weakBrowser, gfx::Rect overviewArea, gfx::Size overviewSize,
+             std::string canvasStr, void (^done)(NSString*, BOOL),
+             const content::CopyFromSurfaceResult& result) {
+            uint8_t r = 0, g = 0, b = 0;
+            if (!result.has_value() || !MeanHexFromBitmap(result->bitmap, r, g, b)) {
+              done(nil, NO);
+              return;
+            }
+            NSString* hex = [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+            uint8_t cr = 0, cg = 0, cb = 0;
+            const bool matchesCanvas =
+                ParseHexRGB(canvasStr, cr, cg, cb) && r == cr && g == cg && b == cb;
+            if (!matchesCanvas || overviewArea.IsEmpty() || overviewSize.IsEmpty()) {
+              done(hex, !matchesCanvas);
+              return;
+            }
+            LanBrowser* strong = weakBrowser;
+            content::RenderWidgetHostView* view = strong ? [strong viewWithPicture] : nullptr;
+            if (!view) {
+              done(nil, NO);
+              return;
+            }
+            view->CopyFromSurface(
+                overviewArea, overviewSize, base::Seconds(2),
+                base::BindPostTaskToCurrentDefault(base::BindOnce(
+                    [](NSString* hex, uint8_t cr, uint8_t cg, uint8_t cb,
+                       void (^done)(NSString*, BOOL),
+                       const content::CopyFromSurfaceResult& overviewResult) {
+                      if (!overviewResult.has_value() || overviewResult->bitmap.drawsNothing()) {
+                        done(nil, NO);
+                        return;
+                      }
+                      done(hex, BitmapHasNonCanvasPixel(overviewResult->bitmap, cr, cg, cb));
+                    },
+                    hex, cr, cg, cb, done)));
+          },
+          weakSelf, overviewArea, overviewSize, canvasStr, done)));
 }
 - (void)executeJavaScript:(NSString*)script inDevTools:(BOOL)inDevTools {
   if (!inDevTools) {
@@ -4121,23 +5528,64 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
     completion(nil, @"no browser");
     return;
   }
-  // Page.captureScreenshot needs a live view. Reject DevTools commands once teardown starts
-  // (page-closes-while-loading.scenario).
+  // Page.captureScreenshot and the others act on the page's view, which a page being torn down no longer has
+  // (crash-page-closed-while-loading).
   if (_contents->IsBeingDestroyed()) {
     completion(nil, @"page closing");
     return;
   }
+  // Simple returnByValue main-world evaluations (PageLoading FCP check, PageProbe, sleep probes, selection reads)
+  // run over the 1-RTT Mojo path when no DevTools client is attached, so they never attach DevToolsAgentHost or
+  // cancel Speculation Rules prerendering.
+  if ([method isEqualToString:@"Runtime.evaluate"] && (!_session || !_session->IsAttached()) &&
+      !self.devToolsEventHandler) {
+    NSData* data = params ? [params dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if ([parsed isKindOfClass:NSDictionary.class]) {
+      NSDictionary* dict = parsed;
+      NSString* expression = dict[@"expression"];
+      BOOL returnByValue = [dict[@"returnByValue"] respondsToSelector:@selector(boolValue)] &&
+                           [dict[@"returnByValue"] boolValue];
+      BOOL simpleKeys = YES;
+      for (NSString* key in dict) {
+        if (![key isEqualToString:@"expression"] && ![key isEqualToString:@"returnByValue"] &&
+            ![key isEqualToString:@"awaitPromise"] && ![key isEqualToString:@"userGesture"]) {
+          simpleKeys = NO;
+          break;
+        }
+      }
+      if (simpleKeys && returnByValue && [expression isKindOfClass:NSString.class]) {
+        BOOL awaitPromise = [dict[@"awaitPromise"] respondsToSelector:@selector(boolValue)] &&
+                            [dict[@"awaitPromise"] boolValue];
+        BOOL userGesture = [dict[@"userGesture"] respondsToSelector:@selector(boolValue)] &&
+                           [dict[@"userGesture"] boolValue];
+        [self evaluateLanScript:expression
+                    inMainWorld:YES
+                   awaitPromise:awaitPromise
+                    userGesture:userGesture
+                    wantsResult:YES
+                     completion:completion];
+        return;
+      }
+    }
+  }
   if (!_session) {
     LanBrowser* __weak weakSelf = self;
-    _session = std::make_unique<lan::PageSession>(_contents, ^(NSString* event, NSString* eventParams) {
-      [weakSelf protocolEvent:event params:eventParams];
-    });
+    _session = std::make_unique<lan::PageSession>(
+        _contents,
+        ^(NSString* event, NSString* eventParams) {
+          [weakSelf protocolEvent:event params:eventParams];
+        },
+        ^bool {
+          LanBrowser* strong = weakSelf;
+          return strong && strong.devToolsEventHandler != nil;
+        });
   }
   _session->Send(UTF8(method), UTF8(params), completion);
 }
 
-// As the CEF bridge: a native drag's payload is kept for the drag; the caller's own
-// events go to devToolsEventHandler while one is set.
+// An MCP drag's payload (Input.dragIntercepted) is kept for the drag; the client's own events go to
+// devToolsEventHandler while one is set.
 - (void)protocolEvent:(NSString*)method params:(NSString*)params {
   if (![method isEqualToString:@"Input.dragIntercepted"]) {
     if (self.devToolsEventHandler && params.length <= 262144) {
@@ -4160,7 +5608,71 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
   self.interceptedDragData = [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
 }
 
-// Runtime.evaluate in the main frame's isolated world `world`, as the CEF bridge does it.
+// Direct 1-RTT Mojo evaluation in Lan's isolated world (ISOLATED_WORLD_ID_LAN) or main world, without DevTools.
+- (void)evaluateLanScript:(NSString*)expression
+              inMainWorld:(BOOL)inMainWorld
+             awaitPromise:(BOOL)awaitPromise
+              userGesture:(BOOL)userGesture
+              wantsResult:(BOOL)wantsResult
+               completion:(void (^)(NSString* _Nullable, NSString* _Nullable))completion {
+  if (!_contents) {
+    completion(nil, @"no browser");
+    return;
+  }
+  if (_contents->IsBeingDestroyed()) {
+    completion(nil, @"page closing");
+    return;
+  }
+  content::RenderFrameHost* frame = _contents->GetPrimaryMainFrame();
+  if (!frame || !frame->IsRenderFrameLive()) {
+    completion(nil, @"no frame");
+    return;
+  }
+  auto remote = std::make_unique<mojo::AssociatedRemote<chrome::mojom::ChromeRenderFrame>>();
+  frame->GetRemoteAssociatedInterfaces()->GetInterface(remote.get());
+  if (!remote->is_bound()) {
+    completion(nil, @"no frame");
+    return;
+  }
+  chrome::mojom::ChromeRenderFrame* raw = remote->get();
+  void (^done)(NSString* _Nullable, NSString* _Nullable) = [completion copy];
+  auto reply = mojo::WrapCallbackWithDropHandler(
+      base::BindOnce(
+          [](std::unique_ptr<mojo::AssociatedRemote<chrome::mojom::ChromeRenderFrame>>,
+             void (^done)(NSString* _Nullable, NSString* _Nullable),
+             bool has_value,
+             base::Value value) {
+            NSString* result = EvaluateResultJSON(has_value, value);
+            dispatch_async(dispatch_get_main_queue(), ^{
+              done(result, nil);
+            });
+          },
+          std::move(remote), done),
+      base::BindOnce(
+          [](void (^done)(NSString* _Nullable, NSString* _Nullable)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              done(nil, @"the page's frame closed");
+            });
+          },
+          done));
+  raw->EvaluateLanIsolatedScript(base::SysNSStringToUTF16(expression), inMainWorld, awaitPromise, userGesture,
+                                 wantsResult, std::move(reply));
+}
+
+- (void)evaluateLanWorldExpression:(NSString*)expression
+                      awaitPromise:(BOOL)awaitPromise
+                       userGesture:(BOOL)userGesture
+                       wantsResult:(BOOL)wantsResult
+                        completion:(void (^)(NSString* _Nullable, NSString* _Nullable))completion {
+  [self evaluateLanScript:expression
+              inMainWorld:NO
+             awaitPromise:awaitPromise
+              userGesture:userGesture
+              wantsResult:wantsResult
+               completion:completion];
+}
+
+// Runtime.evaluate in the main frame's isolated world `world`.
 - (void)evaluateInIsolatedWorld:(NSString*)world
                          params:(NSString*)params
                      completion:(void (^)(NSString* _Nullable, NSString* _Nullable))completion {
@@ -4172,8 +5684,8 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
                      completion:completion];
 }
 
-// The caller's check runs again before each step and right before the script is sent, dropping
-// stale evaluations whose page changed while the frame and world were looked up.
+// The caller's check runs before dispatch (and across any multi-step fallback): Ask on Page
+// drops an evaluation whose page or question changed before the script runs.
 - (void)evaluateInIsolatedWorld:(NSString*)world
                          params:(NSString*)params
                       ifCurrent:(BOOL (^)(void))ifCurrent
@@ -4182,13 +5694,33 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
     completion(nil, @"retired evaluation");
     return;
   }
-  LanBrowser* __weak weakSelf = self;
   id (^parse)(NSString*) = ^id(NSString* json) {
     return json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
                                                   options:0
                                                     error:nil]
                 : nil;
   };
+  if (!world.length || [world isEqualToString:@"lan"]) {
+    NSDictionary* evaluate = parse(params);
+    NSString* expression = [evaluate isKindOfClass:NSDictionary.class] ? evaluate[@"expression"] : nil;
+    if (![expression isKindOfClass:NSString.class]) {
+      completion(nil, @"no expression");
+      return;
+    }
+    BOOL awaitPromise = [evaluate[@"awaitPromise"] respondsToSelector:@selector(boolValue)] &&
+                        [evaluate[@"awaitPromise"] boolValue];
+    BOOL userGesture = [evaluate[@"userGesture"] respondsToSelector:@selector(boolValue)] &&
+                       [evaluate[@"userGesture"] boolValue];
+    BOOL wantsResult = [evaluate[@"returnByValue"] respondsToSelector:@selector(boolValue)] &&
+                       [evaluate[@"returnByValue"] boolValue];
+    [self evaluateLanWorldExpression:expression
+                        awaitPromise:awaitPromise
+                         userGesture:userGesture
+                         wantsResult:wantsResult
+                          completion:completion];
+    return;
+  }
+  LanBrowser* __weak weakSelf = self;
   [self sendDevToolsMethod:@"Page.getFrameTree"
                     params:@"{}"
                 completion:^(NSString* tree, NSString* error) {
@@ -4264,11 +5796,11 @@ static NSString* LanSiteAccessName(extensions::PermissionsManager::UserSiteAcces
 
 namespace {
 
-// In extensions-renderer-reused-on-exit.scenario, a renderer host starts its next process from inside
+// Scenarios only (crash-extensions-renderer-reused-on-exit): a renderer host that starts its next process from inside
 // the notice that its last one ended, before the extensions system has heard of the end. Chrome's
 // RendererStartupHelper then still holds the old process's entry when the new one is created (and so sends it
 // nothing), drops the entry when its turn in the notice comes, and finds the new process untracked once it launches:
-// CHECK(GetRenderer(host) != nullptr || ...) in OnRenderProcessLaunched.
+// CHECK(GetRenderer(host) != nullptr || ...) in OnRenderProcessLaunched, two Lan crash reports (0.1.52, 0.1.54).
 // Chromium handles this on Android and ChromeOS only (renderer-startup-reused-process.patch does it on the Mac).
 // The helper's observer goes in when it registers a process, so the first end (the helper first, then this) puts
 // this one ahead of it for the second.
@@ -4336,6 +5868,26 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   int step_ = 0;
 };
 
+// crash-quit-file-guard: a task runner that keeps what's posted to it and never runs it, as the thread pool's
+// sequences do once shutdown has begun. Drop() deletes the tasks unrun, as Sequence::Clear() does at quit.
+class HeldTaskRunner : public base::TaskRunner {
+ public:
+  bool PostDelayedTask(const base::Location& from_here, base::OnceClosure task, base::TimeDelta delay) override {
+    tasks_.push_back(std::move(task));
+    return true;
+  }
+  size_t Drop() {
+    size_t count = tasks_.size();
+    std::vector<base::OnceClosure> tasks;
+    tasks.swap(tasks_);
+    return count;  // `tasks` goes here, unrun.
+  }
+
+ private:
+  ~HeldTaskRunner() override = default;
+  std::vector<base::OnceClosure> tasks_;
+};
+
 }  // namespace
 
 #pragma mark - LanEngineRuntime
@@ -4371,8 +5923,12 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   g_start_features = [features copy];
 }
 
++ (void)setArguments:(NSArray<NSString*>*)arguments {
+  g_arguments = [arguments copy];
+}
+
 + (void)runMessageLoop {
-  NSArray<NSString*>* given = NSProcessInfo.processInfo.arguments;
+  NSArray<NSString*>* given = g_arguments ?: NSProcessInfo.processInfo.arguments;
   std::vector<std::string> args;
   // Feature lists given on the command line (scripts/perf/bench.sh's BENCH_ARGS) join Lan's: Chromium reads
   // one --enable-features and one --disable-features, and a feature in both stays enabled.
@@ -4387,27 +5943,43 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     }
     return true;
   };
+  // From "--" on, Chromium takes nothing as a switch: that part goes last, after Lan's own switches, or it would open
+  // another folder than Lan's (--user-data-dir below) with none of them in effect.
+  std::vector<std::string> afterSwitches;
   for (NSString* arg in given) {
     std::string a = UTF8(arg);
+    if (!afterSwitches.empty() || base::TrimWhitespaceASCII(a, base::TRIM_ALL) == "--") {
+      afterSwitches.push_back(a);
+      continue;
+    }
     if (takeList(a, "--enable-features=", &givenEnabled) || takeList(a, "--disable-features=", &givenDisabled)) {
       continue;
     }
     args.push_back(a);
   }
-  // The CEF bridge's switches (OnBeforeCommandLineProcessing), which say why each is there.
+  // Lan's own switches.
   args.push_back("--user-data-dir=" + UTF8(g_cache_path));
   args.push_back("--no-first-run");
   args.push_back("--no-default-browser-check");
   args.push_back("--no-startup-window");
+  args.push_back("--disable-session-crashed-bubble");
   args.push_back("--hide-crash-restore-bubble");
   args.push_back("--profile-directory=Default");
   args.push_back("--autoplay-policy=document-user-activation-required");
+  // Unbranded builds default to 100% stack sampling at 10 Hz across all processes; Lan has no profile upload backend.
+  args.push_back("--disable-stack-profiler");
   // --remote-debugging-pipe turns on navigator.webdriver in pages, and Google sign-in then refuses; Chrome
   // copies this switch to every renderer.
   args.push_back("--disable-blink-features=AutomationControlled");
   std::string disabled =
-      "WebRtcHideLocalIpsWithMdns,WebUIOmniboxPopup,WebUIOmniboxAimPopup,AutofillAiWalletPrivatePasses,"
+      // Like Arc, copy images without showing Chrome's confirmation toast (#2058).
+      "ImageCopiedToast,"
+      "WebUIOmniboxPopup,WebUIOmniboxAimPopup,AutofillAiWalletPrivatePasses,"
       "ScalableFrameEviction,OptimizationHints,PreloadingHeuristicsMLModel,HistoryEmbeddings,Glic,LensOverlay,"
+      // Lan does not upload UMA, segmentation, or HangWatcher crash dumps; leaves RendererHangWatcher on.
+      // Keep Ukm enabled because UkmDatabaseClient::PreProfileInit unconditionally passes GetUkmService() to UkmObserver.
+      "EnableHangWatcher,EnableHangWatcherOnGpuProcess,PersistentHistograms,"
+      "SegmentationPlatform,SegmentationPlatformUkmEngine,"
       // Chrome 158 makes the "v10" key (the Keychain item's) unavailable outside Chrome's own data folder and
       // encrypts with a "v11" key instead. Every cookie and password Lan on CEF saved is v10, and a cookie that
       // won't decrypt takes its whole site down with it: everyone signed out at the first engine launch. The
@@ -4415,11 +5987,13 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
       "KeychainKeyProviderUserDataDirProtection,"
       // Chrome unloads a profile once its last Chrome window closes. Lan's pages and spares live outside Chrome's
       // windows, so a profile whose hidden host closed went with pages still in it: ~WebContentsOfBrowserContext
-      // from ProfileDestroyer::Timeout in 0.1.44. Keep the profiles loaded until Lan quits.
+      // from ProfileDestroyer::Timeout (0.1.44 crash reports). Lan's profiles stay loaded until it quits.
       "DestroyProfileOnBrowserClose,"
-      // Chrome's code-sign clone starts a cleanup helper from Versions/<old>/Helpers at quit.
-      // Sparkle replaces the bundle after Lan quits. The helper can lose its framework before it removes
-      // the temporary clone.
+      // Chrome's code sign clone: at quit it starts a cleanup helper from Versions/<old>/Helpers, and Sparkle,
+      // waiting on that quit, replaces the bundle. When the update moves Chrome's version (158 → 159 in 0.1.52)
+      // the folder is gone, so the helper dies at dlopen, the framework bundle CHECK or ICU: 127 "Lan Helper"
+      // crash reports, 20–22 Nov 2026, each leaving a whole-app clone in $TMPDIR/../X. Chrome's own updater keeps
+      // old version folders; Sparkle installs after Lan quits, so Lan doesn't need the clone's protection.
       "MacAppCodeSignClone";
   // LanEngineMain adds AperitifHelpers to this one.
   std::vector<std::string> enabled = {"ForceWebRequestProxyForTest", "WebContentsDiscard", "InfiniteTabsFreezing",
@@ -4462,6 +6036,7 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     }
   }
   args.push_back("--disable-features=" + disabled);
+  args.insert(args.end(), afterSwitches.begin(), afterSwitches.end());
   std::vector<const char*> argv;
   for (const std::string& arg : args) {
     argv.push_back(arg.c_str());
@@ -4474,6 +6049,11 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   // Lan made NSApp, its delegate and its menus: Chrome keeps them (lan_engine_hooks.h).
   lan::g_embedder_owns_app = NSApp.delegate != nil;
   LanEngineMain(static_cast<int>(argv.size()), argv.data());
+  // Chrome has stopped its pipe reader now, so closing our end is safe.
+  if (g_cdp_write_fd >= 0) {
+    close(g_cdp_write_fd);
+    g_cdp_write_fd = -1;
+  }
 }
 
 + (void)quitMessageLoop {
@@ -4497,6 +6077,9 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   return g_live_browsers;
 }
 
++ (BOOL)takesHeldPipeDescriptors {
+  return YES;
+}
 + (BOOL)anotherInstanceWasNotified {
   return lan::g_another_instance_was_notified;
 }
@@ -4534,6 +6117,20 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   g_link_menu_title = [title copy];
   g_link_menu_background = background;
 }
++ (void)setSplitViewTitle:(NSString*)splitView littleWindowTitle:(NSString*)littleWindow captureImageTitle:(NSString*)captureImage {
+  if (splitView.length) {
+    g_split_view_title = [splitView copy];
+  }
+  if (littleWindow.length) {
+    g_little_window_title = [littleWindow copy];
+  }
+  if (captureImage.length) {
+    g_capture_image_title = [captureImage copy];
+  }
+}
++ (void)setManagedExtensionTitle:(NSString*)title removalHint:(NSString* _Nullable)hint {
+  lan::SetManagedExtensionText(UTF8(title), UTF8(hint));
+}
 // One of Chromium's strings in the language it runs in ($1 where a name goes, & before a mnemonic).
 + (NSString*)chromiumString:(LanChromiumString)string {
   if (!g_ready) {
@@ -4552,35 +6149,15 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 + (void)setImageSearchTitle:(NSString* _Nullable (^)(NSString*))block {
   g_image_search_title = [block copy];
 }
++ (void)setSelectionTranslateTitle:(NSString* _Nullable (^)(NSString*, BOOL, BOOL, BOOL))block {
+  g_selection_translate_title = [block copy];
+}
 + (void)setDocumentStartScript:(NSString*)script isolatedScript:(NSString*)isolatedScript world:(NSString*)world {
-  NSMutableArray<NSString*>* all = [NSMutableArray array];
-  for (NSDictionary* params in @[
-         @{@"source" : script ?: @"", @"runImmediately" : @YES},
-         @{@"source" : isolatedScript ?: @"", @"worldName" : world ?: @"", @"runImmediately" : @YES}
-       ]) {
-    if (![params[@"source"] length]) {
-      continue;
-    }
-    NSData* json = [NSJSONSerialization dataWithJSONObject:params options:0 error:nil];
-    if (json) {
-      [all addObject:[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]];
-    }
-  }
-  if ([all isEqualToArray:g_document_start_params ?: @[]]) {
-    return;
-  }
-  g_document_start_params = all;
-  g_document_start_generation += 1;
-  // Pages already open take the new scripts for their next document (#845).
-  std::vector<LanBrowser*> pages;
-  for (const auto& entry : PagesByContents()) {
-    if (LanBrowser* page = entry.second) {
-      pages.push_back(page);
-    }
-  }
-  for (LanBrowser* page : pages) {
-    [page refreshDocumentStartScripts];
-  }
+  g_isolated_start_script = [isolatedScript copy];
+  RendererUpdater::SetLanDocumentStartScripts(
+      script.length ? base::SysNSStringToUTF16(script) : std::u16string(),
+      isolatedScript.length ? base::SysNSStringToUTF16(isolatedScript) : std::u16string(),
+      /*broadcast=*/g_ready);
 }
 + (void)setBundledNetworkRulesExpected:(BOOL)expected {
   if (g_bundled_network_rules_expected.exchange(expected) != expected) {
@@ -4639,17 +6216,56 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   return lan_blocker::ShouldBlock(lan_blocker::WebHost(requestURL.UTF8String ?: ""),
                                   lan_blocker::WebHost(pageURL.UTF8String ?: ""));
 }
-// The last incognito window closed: the off-the-record profile's Browser closes, so Chrome destroys the profile
-// and the next incognito page starts a fresh one.
+// The last incognito window closed: the primary off-the-record profile's Browser closes, so Chrome destroys
+// it and the next incognito page starts a fresh one without disturbing clean MCP off-the-record sessions.
 + (void)endIncognitoSession {
-  for (auto& [profile, host] : Hosts()) {
-    if (profile->IsOffTheRecord() && host->browser()) {
+  for (PageHost* host : AllHosts()) {
+    if (host->browser() && host->browser()->GetProfile()->IsPrimaryOTRProfile()) {
       host->browser()->GetWindow()->Close();
     }
   }
 }
+// A clean MCP session ended: close its hidden host Browser and destroy its off-the-record profile.
++ (void)endAgentCleanSession:(NSString*)sessionKey {
+  std::string key = UTF8(sessionKey);
+  auto& ids = AgentCleanOTRProfileIDs();
+  auto it = ids.find(key);
+  if (it == ids.end()) {
+    return;
+  }
+  Profile::OTRProfileID otr_id = it->second;
+  ids.erase(it);
+  if (g_quit.IsClosing() || !g_browser_process || !g_browser_process->profile_manager()) {
+    return;
+  }
+  Profile* base_profile = g_browser_process->profile_manager()->GetProfileByPath(AgentCleanBaseDir());
+  if (!base_profile || !base_profile->HasOffTheRecordProfile(otr_id)) {
+    return;
+  }
+  Profile* otr = base_profile->GetOffTheRecordProfile(otr_id, /*create_if_needed=*/false);
+  if (!otr) {
+    return;
+  }
+  for (PageHost* host : AllHosts()) {
+    if (host->browser() && host->browser()->GetProfile() == otr) {
+      host->browser()->GetWindow()->Close();
+    }
+  }
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&DestroyAgentCleanOTRProfile, otr->GetWeakPtr()));
+}
++ (NSInteger)agentCleanProfileCount {
+  if (g_quit.IsClosing() || !g_browser_process || !g_browser_process->profile_manager()) {
+    return 0;
+  }
+  Profile* base_profile = g_browser_process->profile_manager()->GetProfileByPath(AgentCleanBaseDir());
+  return base_profile ? static_cast<NSInteger>(base_profile->GetAllOffTheRecordProfiles().size()) : 0;
+}
 + (void)setRelaunchHandler:(void (^)(NSArray<NSString*>*))handler {
   g_relaunch_handler = [handler copy];
+}
++ (void)setRemoteDebuggingHandler:(void (^)(void (^answer)(BOOL allow)))handler {
+  g_remote_debugging_handler = [handler copy];
 }
 + (void)setExtensionTabHandler:(LanBrowser* _Nullable (^)(NSString*, NSString* _Nullable, BOOL,
                                                           LanBrowser* _Nullable))handler {
@@ -4657,6 +6273,40 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 }
 + (void)setStrayPageHandler:(void (^)(NSString*, NSString* _Nullable))handler {
   g_stray_page_handler = [handler copy];
+}
++ (void)setExtensionTabGroupHandler:(void (^)(NSString*, NSString*, NSInteger, NSArray<LanBrowser*>*))handler {
+  g_tab_group_handler = [handler copy];
+}
++ (NSString*)extensionThatMadeTabGroup:(NSString*)groupID {
+  ForgetMakersOfClosedGroups();
+  std::string group = base::SysNSStringToUTF8(groupID);
+  for (const auto& [made, extension] : GroupMakers()) {
+    if (made.ToString() == group) {
+      return NS(extension);
+    }
+  }
+  return nil;
+}
++ (NSArray<LanBrowser*>*)editTabGroup:(NSString*)groupID
+                                title:(NSString*)title
+                                color:(NSNumber*)color
+                          addingPages:(NSArray<LanBrowser*>*)adding
+                        removingPages:(NSArray<LanBrowser*>*)removing {
+  std::optional<base::Token> token = base::Token::FromString(base::SysNSStringToUTF8(groupID));
+  if (!token || g_quit.IsClosing()) {
+    return nil;
+  }
+  const tab_groups::TabGroupId group = tab_groups::TabGroupId::FromRawToken(*token);
+  for (PageHost* host : AllHosts()) {
+    if (host->Holds(group)) {
+      // A closing host is left to close, and the app never heard of an ephemeral group (SendGroups).
+      if (IsClosing(host->browser()) || host->browser()->GetTabStripModel()->IsEphemeralTabGroup(group)) {
+        return nil;
+      }
+      return host->EditGroup(group, title, color, adding, removing);
+    }
+  }
+  return nil;
 }
 + (void)setPageWindowStartHandler:(NSRect (^)(NSSize))handler {
   g_page_window_start = [handler copy];
@@ -4686,6 +6336,10 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
     @"IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW" : @(IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW),
     @"IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD" : @(IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD),
     @"IDC_CONTENT_CONTEXT_COPYLINKLOCATION" : @(IDC_CONTENT_CONTEXT_COPYLINKLOCATION),
+    @"IDC_CONTENT_CONTEXT_COPYIMAGE" : @(IDC_CONTENT_CONTEXT_COPYIMAGE),
+    @"IDC_CONTENT_CONTEXT_SAVEIMAGEAS" : @(IDC_CONTENT_CONTEXT_SAVEIMAGEAS),
+    @"IDC_CONTENT_CONTEXT_TRANSLATE" : @(IDC_CONTENT_CONTEXT_TRANSLATE),
+    @"LAN_TRANSLATE_SELECTION" : @(kMenuTranslateSelection),
     @"IDC_RELOAD" : @(IDC_RELOAD),
     @"IDC_BACK" : @(IDC_BACK),
     @"IDC_FORWARD" : @(IDC_FORWARD),
@@ -4694,7 +6348,29 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   g_next_page_menu_command = command ? command.intValue : -1;
   return command != nil;
 }
+// Test hook: the toast Chrome shows over a page host window ("Image copied", #2058), "none" or "showing <ToastId>".
++ (NSString*)chromeToastState {
+  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+    ToastController* toasts = ToastController::From(browser);
+    if (toasts && toasts->IsShowingToast()) {
+      std::optional<ToastId> toast = toasts->GetCurrentToastId();
+      return [NSString stringWithFormat:@"showing %d", toast ? static_cast<int>(*toast) : -1];
+    }
+  }
+  return @"none";
+}
 + (void)setDownloadDestinationHandler:(void (^)(NSString* _Nullable, NSString*, void (^)(NSString* _Nullable)))handler {
+  void (^old)(NSString* _Nullable, NSString*, void (^)(NSString* _Nullable)) = [handler copy];
+  // Not `old ? ^… : nil`: the engine's compiler takes no block with nil in a conditional.
+  if (!old) {
+    g_download_destination_handler = nil;
+    return;
+  }
+  g_download_destination_handler =
+      ^(NSString* profile, NSString* name, BOOL, void (^done)(NSString* _Nullable)) { old(profile, name, done); };
+}
++ (void)setSaveAsDownloadDestinationHandler:(void (^)(NSString* _Nullable, NSString*, BOOL,
+                                                      void (^)(NSString* _Nullable)))handler {
   g_download_destination_handler = [handler copy];
 }
 + (BOOL)controlDownload:(uint32_t)identifier action:(LanDownloadControl)action {
@@ -4706,12 +6382,15 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 + (void)setProcessEventHandler:(void (^)(NSString*, NSString*, NSString* _Nullable))handler {
   g_process_event_handler = [handler copy];
 }
++ (void)setPageEndedHandler:(void (^)(LanBrowser*, NSString*, NSInteger))handler {
+  g_page_ended_handler = [handler copy];
+}
 + (BOOL)isExtensionWindow:(NSWindow*)window {
   return [g_extension_windows containsObject:window];
 }
 // The hidden window of a profile's Browser (it hosts Chrome's bubbles for Lan's pages).
 + (BOOL)isPageWindow:(NSWindow*)window {
-  for (auto& [profile, host] : Hosts()) {
+  for (PageHost* host : AllHosts()) {
     if (host->window() == window) {
       return YES;
     }
@@ -4752,8 +6431,8 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   }
   return nullptr;
 }
-// lan://debug?hostBrowserView= reports "element=<0|1> shown=<0|1>" for each profile's hidden Browser.
-// Cancelling Clear browsing data triggered a Settings CHECK when Chrome couldn't find that browser element.
+// "element=<0|1> shown=<0|1>" per profile's hidden Browser: whether Chrome finds its browser element, which its
+// Settings CHECKed for (Clear browsing data's Cancel crashed Lan 0.1.50 without it), for lan://debug?hostBrowserView=.
 + (NSString*)pageHostBrowserViewReadout {
   NSMutableArray<NSString*>* hosts = [NSMutableArray array];
   for (auto& [profile, host] : Hosts()) {
@@ -4769,8 +6448,24 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   }
   return hosts.count ? [hosts componentsJoinedByString:@"; "] : @"no host";
 }
-// clear-browsing-data-cancel.scenario hides each host's view so Chrome can't find a browser element
-// when the user cancels the Clear browsing data dialog.
+// "lan=<0|1> active=<0|1>" per profile's hidden Browser: whether the Lan window it rides along with is key or main in
+// the active app, and whether Chrome paints the hidden window (and so the bubbles on it) as active, for
+// lan://debug?hostPaintsActive= (GitHub #1595).
++ (NSString*)pageHostPaintsActiveReadout {
+  NSMutableArray<NSString*>* hosts = [NSMutableArray array];
+  for (auto& [profile, host] : Hosts()) {
+    NSWindow* window = host->window();
+    views::Widget* widget = window ? views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window)) : nullptr;
+    if (!widget) {
+      continue;
+    }
+    [hosts addObject:[NSString stringWithFormat:@"lan=%d active=%d", HostShouldPaintAsActive(window) ? 1 : 0,
+                                                widget->ShouldPaintAsActive() ? 1 : 0]];
+  }
+  return hosts.count ? [hosts componentsJoinedByString:@"; "] : @"no host";
+}
+// Scenarios only: every hidden Browser's view out of sight, so Chrome finds no browser element for its pages, the
+// state a Mac was in when Clear browsing data's Cancel crashed (crash-clear-browsing-data-cancel).
 + (void)setPageHostBrowserViewsHidden:(BOOL)hidden {
   for (auto& [profile, host] : Hosts()) {
     if (views::View* view = host->browser() ? PageHostBrowserView(host->browser()) : nullptr) {
@@ -4778,8 +6473,8 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
     }
   }
 }
-// RendererReuseOnExit starts a renderer while observers are still handling its predecessor's exit.
-// The test reads each step from Chrome's log.
+// Scenarios only: a renderer process started inside the notice that the one before it ended
+// (crash-extensions-renderer-reused-on-exit, RendererReuseOnExit above). Its steps go to Chrome's log.
 + (void)reuseRendererInsideExitNotice {
   if (Hosts().empty()) {
     LOG(WARNING) << "Lan: renderer reuse: no profile";
@@ -4828,17 +6523,25 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
          headers:(NSDictionary<NSString*, NSString*>*)headers
      profilePath:(NSString*)profilePath
       completion:(void (^)(NSInteger, NSString*, NSString*, NSString*))completion {
-  [self fetchURL:url headers:headers profilePath:profilePath restricted:NO completion:completion];
+  [self fetchURL:url headers:headers json:nil profilePath:profilePath restricted:NO completion:completion];
 }
 + (void)fetchPluginURL:(NSString*)url
                headers:(NSDictionary<NSString*, NSString*>*)headers
            profilePath:(NSString*)profilePath
             completion:(void (^)(NSInteger, NSString*, NSString*, NSString*))completion {
-  [self fetchURL:url headers:headers profilePath:profilePath restricted:YES completion:completion];
+  [self fetchURL:url headers:headers json:nil profilePath:profilePath restricted:YES completion:completion];
+}
++ (void)postPluginURL:(NSString*)url
+                 json:(NSString*)json
+              headers:(NSDictionary<NSString*, NSString*>*)headers
+          profilePath:(NSString*)profilePath
+           completion:(void (^)(NSInteger, NSString*, NSString*, NSString*))completion {
+  [self fetchURL:url headers:headers json:json profilePath:profilePath restricted:YES completion:completion];
 }
 // The profile loads first if it hasn't, as a page's does.
 + (void)fetchURL:(NSString*)url
          headers:(NSDictionary<NSString*, NSString*>*)headers
+            json:(NSString*)json
      profilePath:(NSString*)profilePath
       restricted:(BOOL)restricted
       completion:(void (^)(NSInteger, NSString*, NSString*, NSString*))completion {
@@ -4849,10 +6552,11 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
   }
   void (^done)(NSInteger, NSString*, NSString*, NSString*) = [completion copy];
   NSDictionary* sent = [headers copy];
+  NSString* body = [json copy];
   base::FilePath dir = ProfileDir(profilePath);
   ProfileManager* profiles = g_browser_process->profile_manager();
   if (Profile* profile = profiles->GetProfileByPath(dir)) {
-    lan::Fetch(profile, target, sent, restricted, done);
+    lan::Fetch(profile, target, sent, body, restricted, done);
     return;
   }
   LoadingProfiles().insert(dir);
@@ -4862,7 +6566,7 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                                    done(0, url, @"", @"");
                                    return;
                                  }
-                                 lan::Fetch(loaded, target, sent, restricted, done);
+                                 lan::Fetch(loaded, target, sent, body, restricted, done);
                                }));
 }
 + (void)searchHistory:(NSString*)text
@@ -4900,11 +6604,36 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                                  lan::ImportHistory(loaded, database, query, done);
                                }));
 }
++ (void)setSidebarBookmarks:(NSArray<NSDictionary<NSString*, id>*>*)folders profilePath:(NSString*)profilePath {
+  if (!g_ready || g_quit.IsClosing()) {
+    return;
+  }
+  lan::SetSidebarBookmarks(ProfileDir(profilePath), folders ?: @[]);
+}
++ (NSString*)sidebarBookmarksOutlineForProfile:(NSString*)profilePath {
+  if (!g_ready || g_quit.IsClosing()) {
+    return nil;
+  }
+  return lan::SidebarBookmarksOutline(ProfileDir(profilePath));
+}
 + (BOOL)deleteHistoryURL:(NSString*)url profilePath:(NSString*)profilePath {
   Profile* profile = (!g_ready || g_quit.IsClosing())
                          ? nullptr
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   return lan::DeleteHistoryURL(profile, url);
+}
++ (void)setGraphicsFallbackHandler:(void (^)(void))handler {
+  [self whenReady:^{
+    lan::WatchGraphicsFallback(handler);
+  }];
+}
++ (void)seedSiteSearches:(NSArray<NSDictionary<NSString*, NSString*>*>*)steps
+                profilePath:(NSString*)profilePath
+                 completion:(void (^)(BOOL))completion {
+  Profile* profile = (!g_ready || g_quit.IsClosing())
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  lan::SeedSiteSearches(profile, steps ?: @[], completion);
 }
 + (NSInteger)loadStateOfProfile:(NSString*)profilePath {
   if (!g_ready || g_quit.IsClosing()) {
@@ -4951,6 +6680,54 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 + (void)setWebsiteAppearanceChangeHandler:(void (^)(NSInteger))handler {
   lan::SetWebsiteAppearanceHandler(handler);
 }
++ (void)setAdaptiveDarkMode:(BOOL)dark
+                 everywhere:(BOOL)everywhere
+                      sites:(NSDictionary<NSString*, NSNumber*>*)sites
+        lightSubdomainHosts:(NSArray<NSString*>*)lightSubdomainHosts {
+  lan::adaptive_dark::Policy policy;
+  policy.dark = dark;
+  policy.everywhere = everywhere;
+  for (NSString* key in sites) {
+    if (![key isKindOfClass:[NSString class]]) {
+      continue;
+    }
+    NSNumber* value = sites[key];
+    if (![value isKindOfClass:[NSNumber class]]) {
+      continue;
+    }
+    std::string host = base::SysNSStringToUTF8([key lowercaseString]);
+    if (lan::adaptive_dark::TakesSite(policy, host)) {
+      policy.sites.emplace(std::move(host), [value boolValue]);
+    }
+  }
+  for (NSString* domain in lightSubdomainHosts) {
+    if (![domain isKindOfClass:[NSString class]]) {
+      continue;
+    }
+    std::string host = base::SysNSStringToUTF8([domain lowercaseString]);
+    if (lan::adaptive_dark::TakesLightSubdomainHost(policy, host)) {
+      policy.light_subdomain_hosts.push_back(std::move(host));
+    }
+  }
+  CurrentAdaptiveDarkPolicy() = std::move(policy);
+  lan::g_adaptive_dark_web_content = &AdaptsWebContents;
+  if (g_quit.IsClosing()) {
+    return;
+  }
+  std::vector<content::WebContents*> open;
+  open.reserve(PagesByContents().size());
+  for (const auto& [contents, page] : PagesByContents()) {
+    if (contents && page) {
+      open.push_back(contents);
+    }
+  }
+  for (content::WebContents* contents : open) {
+    const bool adapts = ForcesDarkWebContents(contents);
+    if (contents->GetOrCreateWebPreferences().force_dark_mode_enabled != adapts) {
+      contents->OnWebPreferencesChanged();
+    }
+  }
+}
 + (NSString*)secureDNSMode {
   return g_quit.IsClosing() ? nil : lan::SecureDNSPreference("dns_over_https.mode");
 }
@@ -4966,9 +6743,9 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 + (void)setSecureDNSChangeHandler:(void (^)(void))handler {
   lan::SetSecureDNSHandler(handler);
 }
-// allocator-zone-swap-free.scenario frees a block while its system zone is absent from the zone table.
-// This can happen on an AppKit thread while PartitionAlloc moves its own zone to the front at launch.
-// Chrome's fallback used to fail its CHECK when it couldn't find the zone.
+// crash-allocator-zone-swap-race: a free of a system zone's block while that zone is out of the zone table, as when
+// a thread of AppKit's frees one while PartitionAlloc moves its own zone first at load. Chrome's fallback found no
+// zone and CHECKed.
 + (NSString*)debugFreeWhileDefaultZoneMoves {
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
   malloc_zone_t* zone = allocator_shim::LanReplacedDefaultZone();
@@ -4982,6 +6759,23 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 #else
   return @"not PartitionAlloc";
 #endif
+}
+// crash-quit-file-guard: a file stream let go with its file open posts a task that closes the file and deletes the
+// stream's context; at quit the thread pool deletes that task unrun. On a Mac the context guards its descriptor, so
+// base::File then closed a guarded descriptor and macOS killed Lan (EXC_GUARD). Says what became of the descriptor.
++ (NSString*)debugFileStreamCloseDropped {
+  char path[] = "/tmp/lan-file-stream-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    return @"no temporary file";
+  }
+  unlink(path);
+  auto runner = base::MakeRefCounted<HeldTaskRunner>();
+  auto stream = std::make_unique<net::FileStream>(base::File(fd), runner);
+  stream.reset();
+  size_t dropped = runner->Drop();
+  bool closed = fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+  return [NSString stringWithFormat:@"dropped %zu, %@", dropped, closed ? @"closed" : @"left open"];
 }
 + (NSInteger)pageHostTabAnimations {
   return lan::PageHostTabAnimations();
@@ -5019,6 +6813,28 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                            base::BindOnce(^(std::string error) {
                              done(error.empty() ? nil : base::SysUTF8ToNSString(error));
                            }));
+}
++ (void)installPackage:(NSString*)file
+             extension:(NSString*)extensionID
+              manifest:(NSString*)manifestJSON
+           profilePath:(NSString*)profilePath
+            completion:(void (^)(NSString*))completion {
+  void (^done)(NSString*) = [completion copy];
+  Profile* profile = [self loadedProfile:profilePath];
+  if (!profile) {
+    done(@"the profile isn't loaded");
+    return;
+  }
+  std::optional<base::DictValue> manifest =
+      base::JSONReader::ReadDict(base::SysNSStringToUTF8(manifestJSON), base::JSON_PARSE_RFC);
+  if (!manifest) {
+    done(@"needs the extension's manifest");
+    return;
+  }
+  lan::InstallPackage(profile, base::FilePath(file.fileSystemRepresentation), base::SysNSStringToUTF8(extensionID), *manifest,
+                      base::BindOnce(^(std::string error) {
+                        done(error.empty() ? nil : base::SysUTF8ToNSString(error));
+                      }));
 }
 + (BOOL)uninstallExtension:(NSString*)extensionID profilePath:(NSString*)profilePath {
   Profile* profile = [self loadedProfile:profilePath];
@@ -5072,11 +6888,99 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 + (BOOL)resetPreference:(NSString*)name forProfile:(NSString*)profilePath {
   return lan::ResetPreference([self loadedProfile:profilePath], name);
 }
++ (NSArray<NSDictionary<NSString*, id>*>*)linkHandlersForProfile:(NSString*)profilePath {
+  NSMutableArray* rows = [NSMutableArray array];
+  Profile* profile = [self loadedProfile:profilePath];
+  custom_handlers::ProtocolHandlerRegistry* registry =
+      profile ? ProtocolHandlerRegistryFactory::GetForBrowserContext(profile) : nullptr;
+  if (!registry) {
+    return rows;
+  }
+  auto row = [&](const custom_handlers::ProtocolHandler& handler, bool blocked) {
+    [rows addObject:@{
+      @"scheme" : NS(handler.protocol()),
+      @"url" : NS(handler.url().spec()),
+      @"host" : NS(std::string(handler.url().host())),
+      @"isDefault" : @(!blocked && registry->IsDefault(handler)),
+      @"blocked" : @(blocked),
+    }];
+  };
+  std::vector<std::string> schemes;
+  registry->GetRegisteredProtocols(&schemes);
+  std::sort(schemes.begin(), schemes.end());
+  for (const std::string& scheme : schemes) {
+    for (const custom_handlers::ProtocolHandler& handler : registry->GetHandlersFor(scheme)) {
+      row(handler, false);
+    }
+  }
+  for (const custom_handlers::ProtocolHandler& handler : registry->GetIgnoredHandlers()) {
+    row(handler, true);
+  }
+  return rows;
+}
++ (BOOL)removeLinkHandler:(NSString*)scheme url:(NSString*)url blocked:(BOOL)blocked profilePath:(NSString*)profilePath {
+  Profile* profile = [self loadedProfile:profilePath];
+  custom_handlers::ProtocolHandlerRegistry* registry =
+      profile ? ProtocolHandlerRegistryFactory::GetForBrowserContext(profile) : nullptr;
+  if (!registry || !scheme.length || !url.length) {
+    return NO;
+  }
+  custom_handlers::ProtocolHandler handler =
+      custom_handlers::ProtocolHandler::CreateProtocolHandler(base::SysNSStringToUTF8(scheme), GURL(base::SysNSStringToUTF8(url)));
+  if (blocked) {
+    if (!registry->IsIgnored(handler)) {
+      return NO;
+    }
+    registry->RemoveIgnoredHandler(handler);
+    return YES;
+  }
+  if (!registry->IsRegistered(handler)) {
+    return NO;
+  }
+  registry->RemoveHandler(handler);
+  return YES;
+}
++ (NSArray<NSDictionary<NSString*, id>*>*)installedAppsForProfile:(NSString*)profilePath {
+  Profile* profile = (!g_ready || g_quit.IsClosing())
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  return lan::InstalledWebApps(profile);
+}
++ (void)uninstallApp:(NSString*)appID profilePath:(NSString*)profilePath completion:(void (^)(BOOL))completion {
+  Profile* profile = (!g_ready || g_quit.IsClosing())
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  lan::UninstallWebApp(profile, appID, completion);
+}
++ (void)setInstalledAppLinkHandler:(BOOL (^)(NSString*, NSString*, NSString*))handler {
+  lan::SetWebAppLinkHandler(handler);
+}
++ (BOOL)launchApp:(NSString*)appID profilePath:(NSString*)profilePath {
+  Profile* profile = (!g_ready || g_quit.IsClosing())
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  return lan::LaunchWebApp(profile, appID);
+}
 + (void)setProfileLoadedHandler:(void (^)(NSString*))handler {
   lan::SetProfileLoadedHandler(handler);
 }
++ (void)loadSystemProfile:(void (^)(NSString*))completion {
+  void (^done)(NSString*) = [completion copy];
+  if (!g_ready || g_quit.IsClosing()) {
+    done(@"not ready");
+    return;
+  }
+  // As ProfilePickerView loads it: a profile with no windows, downloads or history of its own.
+  g_browser_process->profile_manager()->CreateProfileAsync(
+      ProfileManager::GetSystemProfilePath(), base::BindOnce(^(Profile* loaded) {
+        done(!loaded ? @"none" : loaded->IsSystemProfile() ? @"system" : @"not system");
+      }));
+}
 + (void)setExtensionSettingsChangeHandler:(void (^)(void))handler {
   lan::SetExtensionSettingsHandler(handler);
+}
++ (void)trimMemoryWithAppHidden:(BOOL)appHidden immediate:(BOOL)immediate {
+  lan::TrimMemory(appHidden, immediate);
 }
 
 @end
@@ -5085,8 +6989,9 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 
 namespace {
 
-// LAN_TEST_BACKGROUND=1 keeps the test app in the background when Chrome shows a window.
-BOOL IsBackgroundTest() {
+// A background test copy (LAN_TEST_BACKGROUND, HitchMonitor.swift) never takes the front: Chrome activates the
+// app whenever it shows one of its windows.
+BOOL LanTestBackground() {
   static BOOL background = [NSProcessInfo.processInfo.environment[@"LAN_TEST_BACKGROUND"] isEqualToString:@"1"];
   return background;
 }
@@ -5145,11 +7050,12 @@ BOOL LanIsSystemHotKey(NSEvent* event) {
 namespace {
 
 // AppKit raises "-_newFirstResponderAfterResigning is not a valid message outside of a responder's implementation
-// of -resignFirstResponder" when a text field gives up focus as another window becomes key. Reports from 0.1.53
-// involved the diagnostic report sheet, a page window and the space icon popover (appkit-first-responder-exception.scenario).
-// Chrome configures AppKit to rethrow after -reportException: (content/app/mac_init.mm), which made Lan quit.
-// Returning nil from this method lets AppKit finish the focus change without assigning a new first responder.
-// Other exception names still reach Chrome's handler.
+// of -resignFirstResponder" when a text field in a popover or panel gives up focus while another window takes the
+// key window: the crash-report question's sheet, a page window, the space icon popover (0.1.53 crash reports,
+// crash-first-responder-after-resigning). Other Mac apps get it logged; with Chrome's NSApplicationCrashOnExceptions
+// (content/app/mac_init.mm) AppKit's event loop throws it on after -reportException: and Lan quit. It's caught where
+// it's raised: the method answers nil (no new first responder) and the focus change goes on. Every other exception
+// still reaches Chrome's handling.
 void DropFirstResponderAfterResigningException() {
   SEL sel = NSSelectorFromString(@"_newFirstResponderAfterResigning");
   Method method = class_getInstanceMethod([NSWindow class], sel);
@@ -5176,14 +7082,25 @@ void DropFirstResponderAfterResigningException() {
   NSHashTable<NSEvent*>* _forwardedKeyEvents;
 }
 
-// Lan creates NSApp before ChromeMain. The superclass's +initialize reads the command line in
-// cocoa_l10n_util::ApplyForcedRTL, so give it an empty one until LanEngineMain supplies the arguments.
-// Each helper (--type=...) initializes its own command line in ChromeMain.
+// Lan's app makes NSApp (this class) before ChromeMain, and +[BrowserCrApplication initialize] reads the
+// process's command line (cocoa_l10n_util::ApplyForcedRTL): an empty one until LanEngineMain hands Chrome
+// the real one. Only in the browser process; a helper's ChromeMain reads its own (--type=...). Chrome's other
+// programs that load the framework read their own too: an installed site's app (app_mode_loader in "Lan Apps",
+// whose ChromeAppModeStart gets --launched-by-chrome-process-id from Lan) and the helper that writes it there
+// (web_app_shortcut_copier, whose --mojo-platform-channel-handle is Lan's line to it). Neither is inside Lan.app,
+// and with an empty command line ahead of theirs the copier wrote nothing (Discussion #470).
 + (void)load {
   for (NSString* arg in NSProcessInfo.processInfo.arguments) {
     if ([arg hasPrefix:@"--type="]) {
       return;
     }
+  }
+  // +[NSBundle bundleForClass:] here would run +[BrowserCrApplication initialize] before this, which reads the
+  // command line not made yet: a crash at start. The browser is the app that carries the framework.
+  NSString* frameworks = NSBundle.mainBundle.privateFrameworksPath;
+  if (!frameworks || ![NSFileManager.defaultManager
+                         fileExistsAtPath:[frameworks stringByAppendingPathComponent:@"Lan Framework.framework"]]) {
+    return;
   }
   if (!base::CommandLine::InitializedForCurrentProcess()) {
     base::CommandLine::Init(0, nullptr);
@@ -5200,7 +7117,7 @@ void DropFirstResponderAfterResigningException() {
   if (!self.isActive) {
     g_background_activations++;
   }
-  return !IsBackgroundTest();
+  return !LanTestBackground();
 }
 
 - (void)activateIgnoringOtherApps:(BOOL)flag {
@@ -5221,9 +7138,10 @@ void DropFirstResponderAfterResigningException() {
 // hook (KeyEvent). Enabled macOS shortcuts (LanIsSystemHotKey) take the normal path, as in Chrome and Arc.
 - (void)sendEvent:(NSEvent*)event {
   lan::NoteLastPress(event);
-  // Chrome sends JIS Eisu and Kana key-downs directly to the key window. A page view forwards them to the input
-  // method itself. Lan's command bar, tab rename field and find bar need AppKit's sendEvent: to switch input
-  // sources, including when Karabiner sends Kana on a ⌘ tap (#794).
+  // Chrome sends the JIS Eisu and Kana key-downs straight to the key window so a page sees them as keys
+  // (BrowserCrApplication); AppKit's own sendEvent: is what hands them to the input method, which switches the
+  // input source. A page's view hands them over itself, but Lan's own text fields (the command bar, a tab's rename,
+  // the find bar) never switched to Japanese: Karabiner's ⌘ tap sends Kana (#794). Outside a page they go AppKit's way.
   if (event.type == NSEventTypeKeyDown && (event.keyCode == 0x66 || event.keyCode == 0x68)) {  // kVK_JIS_Eisu, kVK_JIS_Kana
     NSResponder* responder = self.keyWindow.firstResponder;
     if (!([responder isKindOfClass:[NSView class]] && LanIsInPageView(static_cast<NSView*>(responder)))) {

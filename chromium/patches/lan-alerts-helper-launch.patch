@@ -3,16 +3,32 @@ diff --git a/chrome/app/chrome_main_mac.mm b/chrome/app/chrome_main_mac.mm
 +++ b/chrome/app/chrome_main_mac.mm
 @@ -47,8 +47,13 @@
    }
- 
+
    // Check if our executable name matches the helper app for notifications.
-+  // With AperitifHelpers enabled in lan/engine_main.mm, macOS also launches
-+  // "<name> Helper (Aperitif Alerts)" without arguments for notifications.
-+  // In 0.1.46 this helper exited with "Helper application requires --type".
-+  // See alerts-helper-launched-bare.scenario.
++  // Lan: with AperitifHelpers on (lan/engine_main.mm) the notifications come
++  // from "<name> Helper (Aperitif Alerts)", which macOS launches the same way.
++  // Missing it stopped that helper on "Helper application requires --type"
++  // (a 0.1.46 crash report).
    std::string helper_name = path.BaseName().value();
 -  return base::EndsWith(helper_name, chrome::kMacHelperSuffixAlerts);
 +  return base::EndsWith(helper_name, chrome::kMacHelperSuffixAlerts) ||
 +         base::EndsWith(helper_name, " (Aperitif Alerts)");
  }
- 
+
  // Safe Exam Browser has been observed launching helper processes directly,
+@@ -136,5 +141,15 @@
+     return true;
+   }
+
++  // Lan: so does any helper app launched with no --type, whoever launched it.
++  // The browser always passes one; a 0.1.69 crash report had "<name> Helper
++  // (Aperitif)" started bare, and it stopped on "Helper application requires
++  // --type" (crash-helper-bare-launch).
++  if (base::apple::IsBackgroundOnlyProcess() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kProcessType)) {
++    return true;
++  }
++
+   return false;
+ }

@@ -11,7 +11,7 @@ make build
 make preview
 ```
 
-`make smoke` uses a disposable profile to test rendering, tab history, independent session storage in duplicated tabs,
+`make smoke` uses a disposable profile to test rendering, page handover colors, tab history, independent session storage in duplicated tabs and Peek windows,
 and importing synthetic history from SQLite. It checks the optional password prompt callback without saving credentials.
 It writes a screenshot to `dist/preview/`. Run `make help` to list all commands.
 

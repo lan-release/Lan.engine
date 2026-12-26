@@ -88,11 +88,11 @@ class Downloads : public ProfileManagerObserver,
     }
     item->AddObserver(this);
     // Chrome makes an item for every download in the profile's history as it starts, already finished: they
-    // aren't downloads of this session (CEF never reported them), and every one ran Lan's download flight
-    // (a profile with a hundred of them hung the app at launch). A new download starts in progress; an old one
-    // stays quiet until it runs again (resumed), and then reports through OnDownloadUpdated.
+    // aren't downloads of this session, and every one ran Lan's download flight (a profile with a hundred of them
+    // hung the app at launch). A new download starts in progress; an old one stays quiet until it runs again
+    // (resumed), and then reports through OnDownloadUpdated.
     if (item->GetState() == download::DownloadItem::IN_PROGRESS) {
-      updated_(item);
+      updated_(item, /*removed=*/false);
     } else {
       item->SetUserData(kFromHistory, std::make_unique<base::SupportsUserData::Data>());
     }
@@ -113,7 +113,17 @@ class Downloads : public ProfileManagerObserver,
       }
       item->RemoveUserData(kFromHistory);
     }
-    updated_(item);
+    updated_(item, /*removed=*/false);
+  }
+  // A download leaves Chrome's list when an extension erases it (chrome.downloads.erase: Free Download Manager's
+  // cancels and erases each download it takes over) or chrome://downloads' Remove takes it out. Lan heard only the
+  // cancel, and kept a "Cancelled" row for the rest of the session (GitHub #1382). Chrome deletes the item right
+  // after its observers hear this. One from the profile's history was never reported, so its removal isn't either.
+  void OnDownloadRemoved(download::DownloadItem* item) override {
+    if (item->GetUserData(kFromHistory)) {
+      return;
+    }
+    updated_(item, /*removed=*/true);
   }
   void OnDownloadDestroyed(download::DownloadItem* item) override { item->RemoveObserver(this); }
 
@@ -126,6 +136,12 @@ class Downloads : public ProfileManagerObserver,
   }
 
   void WatchManager(Profile* profile) {
+    // The System profile (Chrome's profile picker loads it) has no download service, and its manager can't be made:
+    // BrowserContext::GetDownloadManager asks the missing service for its delegate and crashed Lan (0.1.64,
+    // crash-system-profile-downloads). Nothing downloads there, as in Chrome, whose download code never asks it.
+    if (profile->IsSystemProfile()) {
+      return;
+    }
     content::DownloadManager* manager = profile->GetDownloadManager();
     if (!manager || managers_.count(manager)) {
       return;

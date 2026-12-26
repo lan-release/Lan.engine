@@ -1,0 +1,444 @@
+diff --git a/third_party/blink/renderer/core/css/style_engine.cc b/third_party/blink/renderer/core/css/style_engine.cc
+--- a/third_party/blink/renderer/core/css/style_engine.cc
++++ b/third_party/blink/renderer/core/css/style_engine.cc
+@@ -34,6 +34,7 @@
+
+ #include "base/auto_reset.h"
+ #include "base/functional/function_ref.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/hash/hash.h"
+ #include "base/rand_util.h"
+ #include "third_party/blink/public/mojom/timing/resource_timing.mojom-blink.h"
+@@ -59,6 +60,8 @@
+ #include "third_party/blink/renderer/core/css/navigation_query.h"
+ #include "third_party/blink/renderer/core/css/out_of_flow_data.h"
+ #include "third_party/blink/renderer/core/css/properties/computed_style_utils.h"
++#include "third_party/blink/renderer/core/css/properties/css_property_instances.h"
++#include "third_party/blink/renderer/core/css/properties/longhands.h"
+ #include "third_party/blink/renderer/core/css/property_registration.h"
+ #include "third_party/blink/renderer/core/css/property_registry.h"
+ #include "third_party/blink/renderer/core/css/resolver/media_query_result.h"
+@@ -92,6 +95,7 @@
+ #include "third_party/blink/renderer/core/dom/scriptable_document_parser.h"
+ #include "third_party/blink/renderer/core/dom/shadow_root.h"
+ #include "third_party/blink/renderer/core/frame/frame_owner.h"
++#include "third_party/blink/renderer/core/frame/local_frame_view.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/viewport_data.h"
+@@ -4343,8 +4347,348 @@ void StyleEngine::UpdateStyleAndLayoutTree() {
+   } else {
+     style_recalc_root_.Clear();
+   }
++  UpdateRootPaintsDark();
+   UpdateColorSchemeBackground();
+   GetStyleResolver().PropagateStyleToViewport();
++}
++
++// Lan #2109: check the element's authored background before force dark paints.
++static std::optional<bool> LanPaintsDarkBackground(const ComputedStyle& style,
++                                                   Color* out_color = nullptr) {
++  const Color color =
++      style.VisitedDependentColor(GetCSSPropertyBackgroundColor());
++  if (color.Alpha() < 0.5f) {
++    return std::nullopt;
++  }
++  if (out_color) {
++    *out_color = color;
++  }
++  const SkColor4f rgb = color.toSkColor4f();
++  return 0.2126f * rgb.fR + 0.7152f * rgb.fG + 0.0722f * rgb.fB < 0.2f;
++}
++
++static std::optional<bool> LanPaintsDarkBackground(const Element* element,
++                                                   Color* out_color = nullptr) {
++  const ComputedStyle* style = element ? element->GetComputedStyle() : nullptr;
++  return style ? LanPaintsDarkBackground(*style, out_color) : std::nullopt;
++}
++
++// Lan (#2326): what the page looks like at an element under a point of the
++// window: the nearest painted background around the outermost element that
++// scrolls there, so the app's own panel and not what it shows. A newsletter in
++// Gmail has black margins and dark boxes, and all of Gmail turned with them as
++// the mail scrolled. With nothing painted there but the body or root, the
++// nearest background from the point itself. `painted` is the element whose
++// background it was.
++static std::optional<bool> LanPageLooksDarkAt(Element* hit,
++                                              Element*& painted) {
++  const Document& document = hit->GetDocument();
++  Element* start = hit;
++  for (Element* element = hit; element;
++       element = FlatTreeTraversal::ParentElement(*element)) {
++    if (element == document.body() || element == document.documentElement()) {
++      break;
++    }
++    const ComputedStyle* style = element->GetComputedStyle();
++    if (style && style->ScrollsOverflowY()) {
++      start = element;
++    }
++  }
++  for (Element* element = start; element;
++       element = FlatTreeTraversal::ParentElement(*element)) {
++    if (element == document.body() || element == document.documentElement()) {
++      break;
++    }
++    if (std::optional<bool> paints = LanPaintsDarkBackground(element)) {
++      painted = element;
++      return paints;
++    }
++  }
++  for (Element* element = hit; element;
++       element = FlatTreeTraversal::ParentElement(*element)) {
++    if (std::optional<bool> paints = LanPaintsDarkBackground(element)) {
++      painted = element;
++      return paints;
++    }
++  }
++  return std::nullopt;
++}
++
++void StyleEngine::ClearRootCheckSamples() {
++  for (size_t i = 0; i < 5; ++i) {
++    root_check_elements_[i] = nullptr;
++    root_check_element_dark_[i] = false;
++    root_check_element_valid_[i] = false;
++  }
++}
++
++bool StyleEngine::RootCheckSamplesInvalidated() const {
++  for (size_t i = 0; i < 5; ++i) {
++    if (!root_check_element_valid_[i]) {
++      continue;
++    }
++    const Element* element = root_check_elements_[i].Get();
++    if (!element || !element->isConnected()) {
++      return true;
++    }
++    std::optional<bool> paints = LanPaintsDarkBackground(element);
++    if (!paints.has_value() || *paints != root_check_element_dark_[i]) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Lan: whether the page's own background (the body's when it paints one, else
++// the root's) is dark once its transitions are over.
++static bool LanPageBackgroundIsDark(const Document& document) {
++  const Element* const elements[] = {document.body(),
++                                     document.documentElement()};
++  for (const Element* element : elements) {
++    const ComputedStyle* style =
++        element ? element->GetComputedStyle() : nullptr;
++    if (!style) {
++      continue;
++    }
++    if (std::optional<bool> paints =
++            LanPaintsDarkBackground(*style->GetBaseComputedStyleOrThis())) {
++      return *paints;
++    }
++  }
++  return false;
++}
++
++void StyleEngine::UpdateRootPaintsDark() {
++  // Lan: TryOwnDarkLook reads this update itself.
++  if (trying_own_dark_look_) {
++    return;
++  }
++  bool candidate = false;
++  Color bg_color;
++  const Settings* settings = GetDocument().GetSettings();
++  if (settings && settings->GetForceDarkModeEnabled() &&
++      !GetDocument().Printing()) {
++    std::optional<bool> page =
++        LanPaintsDarkBackground(GetDocument().body(), &bg_color);
++    if (!page.has_value()) {
++      page = LanPaintsDarkBackground(GetDocument().documentElement(), &bg_color);
++    }
++    candidate = page.value_or(false);
++  }
++  // Lan: the dark colour that only force dark gives the page (TryOwnDarkLook).
++  if (own_dark_look_refused_) {
++    if (candidate && bg_color == refused_bg_color_) {
++      candidate = false;
++    } else {
++      own_dark_look_refused_ = false;
++    }
++  }
++  const bool was_candidate = root_candidate_dark_;
++  root_candidate_dark_ = candidate;
++  if (!candidate) {
++    root_check_stable_count_ = 0;
++    root_bg_color_ = Color::kTransparent;
++    ClearRootCheckSamples();
++    SetRootPaintsDark(false);
++    return;
++  }
++  // Read LocalFrameView size directly so style recalc never forces layout.
++  LocalFrameView* view = GetDocument().View();
++  const gfx::Size view_size = view ? view->Size() : gfx::Size();
++  const bool size_changed =
++      view && (view_size.width() != last_root_check_width_ ||
++               view_size.height() != last_root_check_height_);
++  if (!was_candidate || bg_color != root_bg_color_ || size_changed ||
++      RootCheckSamplesInvalidated()) {
++    root_check_stable_count_ = 0;
++    root_bg_color_ = bg_color;
++  }
++  if (!was_candidate) {
++    SetRootPaintsDark(true);
++  }
++  ScheduleRootPaintsDarkCheck();
++}
++
++void StyleEngine::SetRootPaintsDark(bool paints_dark) {
++  if (paints_dark == root_paints_dark_) {
++    return;
++  }
++  root_paints_dark_ = paints_dark;
++  // Defer scheme update to its own task because style recalc is in flight.
++  GetDocument()
++      .GetTaskRunner(TaskType::kInternalDefault)
++      ->PostTask(FROM_HERE,
++                 BindOnce(paints_dark ? &StyleEngine::TryOwnDarkLook
++                                      : &StyleEngine::ColorSchemeChanged,
++                          WrapWeakPersistent(this)));
++}
++
++void StyleEngine::TryOwnDarkLook() {
++  Document& document = GetDocument();
++  if (!root_paints_dark_ || !document.IsActive()) {
++    ColorSchemeChanged();
++    return;
++  }
++  // Lan: force dark also makes the used color scheme dark, so light-dark() and
++  // system colours turn dark with it: LinkedIn's body is
++  // light-dark(#f4f2ee, #000). Force dark went off for that black, the body
++  // turned light, force dark came back on, and the page flashed without end.
++  // So force dark goes off and the page is looked at again within this task,
++  // before anything paints: a look that goes with force dark isn't the page's.
++  int dark = 0;
++  int light = 0;
++  bool own = false;
++  {
++    base::AutoReset<bool> trying(&trying_own_dark_look_, true);
++    ColorSchemeChanged();
++    document.UpdateStyleAndLayoutTree();
++    if (!document.IsActive()) {
++      return;
++    }
++    own = LanPageBackgroundIsDark(document);
++    if (own) {
++      // The same for the panels over a body that is dark of its own.
++      CountRootCheckPoints(dark, light, nullptr);
++    }
++  }
++  if (own && (dark + light == 0 || dark > light)) {
++    own_dark_look_refusals_ = 0;
++    return;
++  }
++  if (!own) {
++    own_dark_look_refused_ = true;
++    refused_bg_color_ = root_bg_color_;
++    root_candidate_dark_ = false;
++  }
++  // Tried again after 250 ms, then half as often each time, up to 8 s.
++  own_dark_look_retry_ = base::TimeTicks::Now() +
++                         base::Milliseconds(250 << own_dark_look_refusals_);
++  if (own_dark_look_refusals_ < 5) {
++    ++own_dark_look_refusals_;
++  }
++  root_paints_dark_ = false;
++  root_check_stable_count_ = 0;
++  ColorSchemeChanged();
++}
++
++void StyleEngine::ScheduleRootPaintsDarkCheck() {
++  if (root_check_pending_) {
++    return;
++  }
++  root_check_pending_ = true;
++  // Slow down settled pages up to 1500 ms without stopping checks permanently.
++  base::TimeDelta interval;
++  switch (root_check_stable_count_) {
++    case 0:
++      interval = base::Milliseconds(250);
++      break;
++    case 1:
++      interval = base::Milliseconds(500);
++      break;
++    case 2:
++      interval = base::Milliseconds(1000);
++      break;
++    default:
++      interval = base::Milliseconds(1500);
++      break;
++  }
++  const base::TimeDelta delay = std::max(
++      base::TimeDelta(), last_root_check_ + interval - base::TimeTicks::Now());
++  GetDocument()
++      .GetTaskRunner(TaskType::kInternalDefault)
++      ->PostDelayedTask(FROM_HERE,
++                        BindOnce(&StyleEngine::CheckRootPaintsDark,
++                                 WrapWeakPersistent(this)),
++                        delay);
++}
++
++void StyleEngine::CountRootCheckPoints(int& dark,
++                                       int& light,
++                                       bool* samples_changed) {
++  Document& document = GetDocument();
++  LocalFrameView* view = document.View();
++  LocalFrame* frame = document.GetFrame();
++  const gfx::Size view_size = view ? view->Size() : gfx::Size();
++  if (!frame || view_size.width() <= 0 || view_size.height() <= 0) {
++    return;
++  }
++  // ElementFromPoint takes CSS pixels, so divide view size by layout zoom.
++  const float zoom = frame->LayoutZoomFactor();
++  const double width =
++      zoom > 0.0f ? view_size.width() / zoom : view_size.width();
++  const double height =
++      zoom > 0.0f ? view_size.height() / zoom : view_size.height();
++  constexpr std::pair<double, double> kPoints[] = {
++      {0.5, 0.5}, {0.25, 0.25}, {0.75, 0.25}, {0.25, 0.75}, {0.75, 0.75}};
++  for (size_t i = 0; i < 5; ++i) {
++    const auto& [fx, fy] = kPoints[i];
++    Element* hit_element = nullptr;
++    bool hit_dark = false;
++    bool hit_valid = false;
++    if (Element* hit = document.ElementFromPoint(width * fx, height * fy)) {
++      if (std::optional<bool> paints = LanPageLooksDarkAt(hit, hit_element)) {
++        hit_dark = *paints;
++        hit_valid = true;
++        ++(hit_dark ? dark : light);
++      }
++    }
++    if (!samples_changed) {
++      continue;
++    }
++    if (root_check_element_valid_[i] != hit_valid ||
++        root_check_elements_[i].Get() != hit_element ||
++        root_check_element_dark_[i] != hit_dark) {
++      *samples_changed = true;
++    }
++    root_check_elements_[i] = hit_element;
++    root_check_element_dark_[i] = hit_dark;
++    root_check_element_valid_[i] = hit_valid;
++  }
++}
++
++void StyleEngine::CheckRootPaintsDark() {
++  Document& document = GetDocument();
++  LocalFrameView* view = document.View();
++  if (!document.IsActive() || !view || !document.GetFrame() ||
++      !root_candidate_dark_) {
++    root_check_pending_ = false;
++    return;
++  }
++  const gfx::Size view_size = view->Size();
++  if (view_size.width() <= 0 || view_size.height() <= 0) {
++    last_root_check_ = base::TimeTicks::Now();
++    root_check_pending_ = false;
++    return;
++  }
++  last_root_check_width_ = view_size.width();
++  last_root_check_height_ = view_size.height();
++  int dark = 0;
++  int light = 0;
++  bool samples_changed = false;
++  CountRootCheckPoints(dark, light, &samples_changed);
++  last_root_check_ = base::TimeTicks::Now();
++  root_check_pending_ = false;
++  if (!root_candidate_dark_) {
++    ClearRootCheckSamples();
++    return;
++  }
++  if (dark + light == 0) {
++    return;
++  }
++  // Darkened once, a page goes back to its own look only when nearly all of it
++  // is dark, so a close call doesn't turn it back and forth.
++  const bool result_dark =
++      root_paints_dark_ ? dark > light
++                        : dark >= light + 3 &&
++                              last_root_check_ >= own_dark_look_retry_;
++  if (result_dark != root_paints_dark_) {
++    root_check_stable_count_ = 0;
++    SetRootPaintsDark(result_dark);
++  } else if (samples_changed) {
++    root_check_stable_count_ = 0;
++  } else if (root_check_stable_count_ < 3) {
++    ++root_check_stable_count_;
++  }
+ }
+
+ void StyleEngine::ViewportDefiningElementDidChange() {
+@@ -4594,7 +4938,8 @@ void StyleEngine::UpdateColorScheme() {
+   mojom::blink::PreferredContrast old_preferred_contrast = preferred_contrast_;
+   preferred_contrast_ = settings->GetPreferredContrast();
+   bool old_force_dark_mode_enabled = force_dark_mode_enabled_;
+-  force_dark_mode_enabled_ = settings->GetForceDarkModeEnabled();
++  force_dark_mode_enabled_ =
++      settings->GetForceDarkModeEnabled() && !root_paints_dark_;
+   bool media_feature_override_color_scheme = false;
+   bool media_feature_override_contrast = false;
+
+@@ -4991,6 +5336,9 @@ void StyleEngine::Trace(Visitor* visitor) const {
+   visitor->Trace(element_keeps_random_caching_key_alive_);
+   visitor->Trace(navigation_locations_);
+   visitor->Trace(flat_tree_moved_nodes_);
++  for (const auto& element : root_check_elements_) {
++    visitor->Trace(element);
++  }
+   FontSelectorClient::Trace(visitor);
+ }
+
+diff --git a/third_party/blink/renderer/core/css/style_engine.h b/third_party/blink/renderer/core/css/style_engine.h
+--- a/third_party/blink/renderer/core/css/style_engine.h
++++ b/third_party/blink/renderer/core/css/style_engine.h
+@@ -35,6 +35,7 @@
+
+ #include "base/auto_reset.h"
+ #include "base/gtest_prod_util.h"
++#include "base/time/time.h"
+ #include "third_party/blink/public/common/css/forced_colors.h"
+ #include "third_party/blink/public/mojom/css/preferred_color_scheme.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/css/preferred_contrast.mojom-blink-forward.h"
+@@ -1261,6 +1262,35 @@ class CORE_EXPORT StyleEngine final : public GarbageCo
+   Color forced_background_color_;
+
+   bool force_dark_mode_enabled_{false};
++  // Lan #2109: page paints its own dark background, so force dark stays off.
++  bool root_paints_dark_{false};
++  void UpdateRootPaintsDark();
++  // Lan #2326: verify sampled page coverage with capped backoff up to 1500 ms.
++  bool root_candidate_dark_{false};
++  bool root_check_pending_{false};
++  uint8_t root_check_stable_count_{0};
++  Color root_bg_color_;
++  int last_root_check_width_{0};
++  int last_root_check_height_{0};
++  WeakMember<Element> root_check_elements_[5];
++  bool root_check_element_dark_[5]{};
++  bool root_check_element_valid_[5]{};
++  base::TimeTicks last_root_check_;
++  void ClearRootCheckSamples();
++  bool RootCheckSamplesInvalidated() const;
++  void SetRootPaintsDark(bool paints_dark);
++  void ScheduleRootPaintsDarkCheck();
++  void CheckRootPaintsDark();
++  void CountRootCheckPoints(int& dark, int& light, bool* samples_changed);
++  // Lan: force dark goes off to see whether the dark look is the page's own;
++  // the body's colour that turned out to come from force dark; and when to try
++  // again where only force dark made the panels dark.
++  void TryOwnDarkLook();
++  bool trying_own_dark_look_{false};
++  bool own_dark_look_refused_{false};
++  Color refused_bg_color_;
++  int own_dark_look_refusals_{0};
++  base::TimeTicks own_dark_look_retry_;
+
+   friend class NodeTest;
+   friend class StyleCascadeTest;

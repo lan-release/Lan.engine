@@ -1,5 +1,5 @@
-// Startup hooks installed by the embedder before ChromeMain runs.
-// A standalone Chrome process leaves them unset.
+// Lan's hooks into Chrome's startup (Lan.engine/chromium). //lan sets them before
+// ChromeMain runs; Chrome itself never does, so nothing here changes Chrome's behaviour.
 #ifndef CHROME_BROWSER_LAN_ENGINE_HOOKS_H_
 #define CHROME_BROWSER_LAN_ENGINE_HOOKS_H_
 
@@ -19,6 +19,7 @@ class BrowserContext;
 class WebContents;
 struct ContextMenuParams;
 struct GlobalRenderFrameHostId;
+struct Referrer;
 class NavigationThrottleRegistry;
 }
 namespace ui {
@@ -33,6 +34,12 @@ struct NativeWebKeyboardEvent;
 }
 namespace download {
 class DownloadItem;
+}
+namespace extensions {
+class Extension;
+}
+namespace tab_groups {
+class TabGroupId;
 }
 class GURL;
 namespace url {
@@ -57,8 +64,9 @@ inline void (*g_prepare_browser_shutdown)() = nullptr;
 // A page asked to come to the front: an extension (chrome.tabs.update with active: true, or chrome.windows.update
 // with focused: true for its window's active tab; by_page false) or the page itself (window.focus(), clients.focus()
 // after a notification click). Lan selects its tab; Chrome's window never shows (patches/page-activate.patch,
-// patches/extension-tab-activate.patch, patches/extension-window-focus.patch).
-using PageActivationHook = void (*)(content::WebContents* contents, bool by_page);
+// patches/extension-tab-activate.patch, patches/extension-window-focus.patch). Returns false for a page of an installed
+// web app's own window, which does show: Chrome brings that one forward itself (GitHub #1914).
+using PageActivationHook = bool (*)(content::WebContents* contents, bool by_page);
 inline PageActivationHook g_page_activation = nullptr;
 
 // A page's translate state changed (`state_json`: LanTranslateState plus the step), for Lan's own translate UI
@@ -111,15 +119,20 @@ inline PageWindowActiveHook g_page_window_active = nullptr;
 using ExclusiveAccessNoticeHook = bool (*)(content::WebContents* contents, int type, bool force_update);
 inline ExclusiveAccessNoticeHook g_exclusive_access_notice = nullptr;
 
+// A copy of Lan on a data folder of its own (LAN_DATA_DIR: a scenario's, a second copy for testing) never makes
+// itself the Mac's app for a kind of link a site was let open: that would take mailto: away from the user's real Lan
+// or mail app (patches/lan-link-handlers.patch, GitHub #1103).
+inline bool g_test_copy = false;
+
 // Whether a page is one of Lan's. Its DevTools never dock into Chrome's window: they open in a DevTools window
 // of their own, which Lan's layer takes over (patches/lan-devtools.patch).
 using IsLanPageHook = bool (*)(const content::WebContents* contents);
 inline IsLanPageHook g_is_lan_page = nullptr;
 
-// Lan's ad and tracker blocking (Settings): whether a subresource or subframe request from `frame` is stopped,
-// as the CEF bridge decides (LanContentBlocker.h). A frame's navigation has no `frame` (Chromium proxies it with
-// no process); `top_frame` is then the origin of the page it navigates in, from the navigation's isolation info,
-// or null. Top-level navigations never come here (patches/lan-content-blocking.patch).
+// Lan's ad and tracker blocking (Settings): whether a subresource or subframe request from `frame` is stopped, as
+// LanContentBlocker.h decides. A frame's navigation has no `frame` (Chromium proxies it with no process); `top_frame`
+// is then the origin of the page it navigates in, from the navigation's isolation info, or null. Top-level
+// navigations never come here (patches/lan-content-blocking.patch).
 using BlockRequestHook = bool (*)(const GURL& url,
                                   const content::GlobalRenderFrameHostId& frame,
                                   const url::Origin* top_frame);
@@ -157,12 +170,17 @@ inline RelaunchHook g_relaunch = nullptr;
 
 // A link a page of Lan's opens anywhere but in its own tab (a target=_blank or ⌘-click link, a Shift-click,
 // window.open, Chrome's split view click): Lan may open it its own way instead (a Peek, a Little Window, a split
-// pane, another app), and then Chrome makes no tab (true), as the CEF bridge's OnBeforePopup and
-// OnOpenURLFromTab did (patches/lan-links.patch).
+// pane, another app), and then Chrome makes no tab (true, patches/lan-links.patch). `keeps_opener`: the new
+// page is one its opener holds on to (window.open without noopener), which a Little Window keeps a pop-up rather
+// than load in place (#1335). `initiator_origin` and `referrer`: the frame the link is in and what its request says it
+// came from, where Chrome still has them (a page made for the link told Lan as it was made).
 using LinkOpenHook = bool (*)(content::WebContents* source,
                               const GURL& url,
                               WindowOpenDisposition disposition,
-                              bool user_gesture);
+                              bool user_gesture,
+                              bool keeps_opener,
+                              const std::optional<url::Origin>& initiator_origin,
+                              const content::Referrer& referrer);
 inline LinkOpenHook g_link_open = nullptr;
 
 // An address no page loads (another app's, Lan's lan-boost:) from a page of Lan's: Lan asks about it over the
@@ -176,13 +194,13 @@ using ExternalProtocolHook = bool (*)(content::WebContents* contents,
 inline ExternalProtocolHook g_external_protocol = nullptr;
 
 // Lan's navigation throttles, for its pages' own navigations: a link that opens in a Peek, a page Lan shows in
-// its WebKit engine (the CEF bridge's OnBeforeBrowse).
+// its WebKit engine.
 using NavigationThrottlesHook = void (*)(content::NavigationThrottleRegistry& registry);
 inline NavigationThrottlesHook g_navigation_throttles = nullptr;
 
 // A download a page of Lan's starts: Lan may take it instead (an Option-clicked link opens in Split View, as in
-// Arc, GitHub #298; the CEF bridge's CanDownload). True: no download.
-using DownloadInterceptHook = bool (*)(content::WebContents* contents, const GURL& url);
+// Arc, GitHub #298). `request_origin`: the frame the link is in. True: no download.
+using DownloadInterceptHook = bool (*)(content::WebContents* contents, const GURL& url, const std::string& request_origin);
 inline DownloadInterceptHook g_download_intercept = nullptr;
 
 // Whether Lan is closing this page of its own. Its beforeunload runs, as in Chrome, but it never asks "Leave site?":
@@ -193,7 +211,13 @@ inline ClosingWithoutAskingHook g_closing_without_asking = nullptr;
 // Whether Lan manages an installed extension in this profile: a shared extension, which Lan's Settings keep in
 // every profile the person picked (GitHub discussion #595). chrome://extensions says "Managed by Lan" for it instead of
 // nothing; Lan's ManagementPolicy provider keeps it installed (patches/extension-managed-by-lan.patch).
-using ExtensionManagedHook = bool (*)(content::BrowserContext* context, const std::string& extension_id);
+struct ManagedExtensionText {
+  std::string title = "Managed by Lan";
+  std::u16string error = u"Lan manages this extension. Remove it, or choose its profiles, in Lan's Settings ▸ Extensions.";
+  std::string hint = "Lan manages this extension. Remove it, or choose its profiles, in Lan’s Settings ▸ Extensions.";
+};
+using ExtensionManagedHook = const ManagedExtensionText* (*)(content::BrowserContext* context,
+                                                            const std::string& extension_id);
 inline ExtensionManagedHook g_extension_managed = nullptr;
 
 // A shared extension whose data comes from the profile it was set up in (discussion #595's follow-up): the context
@@ -207,6 +231,20 @@ inline ExtensionStorageContextHook g_extension_storage_context = nullptr;
 using ExtensionStoragePeersHook = std::vector<content::BrowserContext*> (*)(content::BrowserContext* context,
                                                                            const std::string& extension_id);
 inline ExtensionStoragePeersHook g_extension_storage_peers = nullptr;
+
+// An extension's chrome.tabs.group made a new tab group, once it is made: Lan's app names the extension that made a
+// group. Chrome keeps no extension with a group: its TabGroupVisualData holds the title, the colour and the closed
+// state (patches/lan-extension-tab-group-maker.patch).
+using ExtensionMadeTabGroupHook = void (*)(const extensions::Extension* extension, const tab_groups::TabGroupId& group);
+inline ExtensionMadeTabGroupHook g_extension_made_tab_group = nullptr;
+
+// Adaptive Dark Mode (Safari 27.3 design): whether a page of Lan's is darkened at paint time by
+// Blink's DarkModeFilter (patches/lan-adaptive-dark-mode.patch). Null until Lan configures it;
+// when true, GetPreferredColorScheme answers dark (so color-scheme: light dark pages keep their
+// own dark style) and OverrideWebPreferences / OverrideWebPreferencesAfterNavigation set
+// force_dark_mode_enabled per WebContents with no CSS injection.
+using AdaptiveDarkWebContentHook = bool (*)(content::WebContents* contents);
+inline AdaptiveDarkWebContentHook g_adaptive_dark_web_content = nullptr;
 
 }  // namespace lan
 

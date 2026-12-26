@@ -32,7 +32,7 @@ static NSString *HistoryFixture(void) {
 @interface Preview : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(nonatomic) BOOL smoke, complete;
 @property(nonatomic, strong) NSWindow *window;
-@property(nonatomic, strong) LanBrowser *browser, *duplicate, *privateCopy;
+@property(nonatomic, strong) LanBrowser *browser, *duplicate, *peek, *privateCopy;
 @property(nonatomic, strong) NSURL *page;
 @property(nonatomic, copy) NSString *screenshot;
 @end
@@ -70,7 +70,7 @@ static NSString *HistoryFixture(void) {
     printf("Chromium %s · %s · JavaScript, Canvas and %s passed\n%s\n",
            LanEngineRuntime.chromiumVersion.UTF8String, [NSBundle bundleForClass:LanBrowser.class].bundleIdentifier.UTF8String,
            HistoryMethod.UTF8String, self.screenshot.fileSystemRepresentation);
-    if (self.smoke) puts("Tab duplication, history import and password prompt API passed");
+    if (self.smoke) puts("Page handover color, tab duplication, Peek session storage, history import and password prompt API passed");
     fflush(stdout);
     if (self.smoke) [LanEngineRuntime closeAllBrowsersAndQuit];
 }
@@ -122,20 +122,33 @@ static NSString *HistoryFixture(void) {
     }];
 }
 
-- (void)verifyDuplicateState {
-    NSString *check = @"history.length === 2 && sessionStorage.getItem('marker') === 'source' && "
-        "(sessionStorage.setItem('marker','copy'), sessionStorage.getItem('marker') === 'copy')";
-    [self send:@"Runtime.evaluate" on:self.duplicate params:@{@"expression":check} then:^(NSDictionary *copy) {
+- (void)verifyCopy:(LanBrowser *)browser historyLength:(NSInteger)length then:(void (^)(void))then {
+    NSString *check = [NSString stringWithFormat:
+        @"history.length === %ld && sessionStorage.getItem('marker') === 'source' && "
+         "(sessionStorage.setItem('marker','copy'), sessionStorage.getItem('marker') === 'copy')", (long)length];
+    [self send:@"Runtime.evaluate" on:browser params:@{@"expression":check} then:^(NSDictionary *copy) {
         if (![copy[@"result"][@"value"] isEqual:@YES]) {
-            [self fail:@"duplicate did not inherit page history and session storage"]; return;
+            [self fail:[NSString stringWithFormat:@"unexpected history or session storage at %@", browser.currentURL]];
+            return;
         }
         [self send:@"Runtime.evaluate" on:self.browser params:@{@"expression":@"sessionStorage.getItem('marker')"}
              then:^(NSDictionary *original) {
             if (![original[@"result"][@"value"] isEqual:@"source"]) {
-                [self fail:@"writing to the duplicate changed the source"]; return;
+                [self fail:@"writing to the copy changed the source"]; return;
             }
-            [self verifyPrivateCopy];
+            then();
         }];
+    }];
+}
+
+- (void)verifyPeek {
+    // A link opened in Peek keeps this site's session but starts a new history.
+    NSString *url = [self.page.absoluteString stringByAppendingString:@"?peek"];
+    self.peek = [[LanBrowser alloc] initWithFrame:self.browser.containerView.bounds url:url
+        delegate:nil incognito:NO profilePath:nil duplicating:self.browser];
+    [self.browser.containerView addSubview:self.peek.containerView];
+    [self whenLoaded:self.peek at:url then:^{
+        [self verifyCopy:self.peek historyLength:1 then:^{ [self verifyPrivateCopy]; }];
     }];
 }
 
@@ -149,7 +162,9 @@ static NSString *HistoryFixture(void) {
             self.duplicate = [[LanBrowser alloc] initWithFrame:self.browser.containerView.bounds url:url
                 delegate:nil incognito:NO profilePath:nil duplicating:self.browser];
             [self.browser.containerView addSubview:self.duplicate.containerView];
-            [self whenLoaded:self.duplicate at:url then:^{ [self verifyDuplicateState]; }];
+            [self whenLoaded:self.duplicate at:url then:^{
+                [self verifyCopy:self.duplicate historyLength:2 then:^{ [self verifyPeek]; }];
+            }];
         }];
     }];
 }
@@ -179,6 +194,18 @@ static NSString *HistoryFixture(void) {
         ![LanEngineRuntime respondsToSelector:@selector(importHistoryFrom:query:profilePath:completion:)] ||
         !protocol_getMethodDescription(@protocol(LanBrowserDelegate), @selector(browser:asksPasswordSave:completion:), NO, YES).name)) {
         [self fail:@"missing tab duplication, history import or optional password prompt API"]; return;
+    }
+    if (self.smoke) {
+        if (![self.browser respondsToSelector:@selector(setHandoverColor:)] ||
+            ![self.browser respondsToSelector:@selector(handoverColor)]) {
+            [self fail:@"missing page handover color API"]; return;
+        }
+        NSMutableString *color = [@"#102435" mutableCopy];
+        self.browser.handoverColor = color;
+        [color setString:@"#FFFFFF"];
+        if (![self.browser.handoverColor isEqual:@"#102435"]) { [self fail:@"page did not copy its handover color"]; return; }
+        self.browser.handoverColor = nil;
+        if (self.browser.handoverColor) { [self fail:@"page did not clear its handover color"]; return; }
     }
     [self send:HistoryMethod on:self.browser params:@{} then:^(NSDictionary *history) {
         id encoded = history[@"history"];

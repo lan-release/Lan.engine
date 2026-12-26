@@ -10,7 +10,7 @@ diff --git a/chrome/browser/extensions/api/messaging/chrome_messaging_delegate.c
  #include "extensions/common/api/messaging/port_id.h"
  #include "extensions/common/extension.h"
 @@ -82,6 +83,12 @@ ChromeMessagingDelegate::IsNativeMessagingHostAllowed(
- 
+
  std::optional<base::DictValue> ChromeMessagingDelegate::MaybeGetTabInfo(
      content::WebContents* web_contents) {
 +  // Lan: a side panel page that Lan hosts in a tab of its own (marked by
@@ -48,13 +48,38 @@ diff --git a/chrome/browser/extensions/api/tabs/tabs_api.cc b/chrome/browser/ext
    if (caller_contents && ExtensionTabUtil::GetTabId(caller_contents) >= 0) {
      return RespondNow(ArgumentList(tabs::Get::Results::Create(
          CreateTabObjectHelper(caller_contents, extension(),
+diff --git a/chrome/browser/extensions/chrome_extensions_browser_client.cc b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+--- a/chrome/browser/extensions/chrome_extensions_browser_client.cc
++++ b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+@@ -144,6 +144,7 @@
+ #include "extensions/browser/screenshot_access.h"
+ #include "extensions/browser/unpacked_installer.h"
+ #include "extensions/browser/url_request_util.h"
++#include "extensions/browser/view_type_utils.h"
+ #include "extensions/common/extension_id.h"
+ #include "extensions/common/extension_urls.h"
+ #include "extensions/common/features/feature_channel.h"
+@@ -741,7 +742,12 @@
+     int* window_id) {
+   sessions::SessionTabHelper* session_tab_helper =
+       sessions::SessionTabHelper::FromWebContents(web_contents);
+-  if (session_tab_helper) {
++  // Lan: a side panel page that Lan hosts in a tab of its own (marked by
++  // Lan.extensionSidePanel) has no tab, as in Chrome's side panel. An
++  // extension's network rule for requests without a tab (TAB_ID_NONE) covers
++  // the panel's own requests only then.
++  if (session_tab_helper &&
++      GetViewType(web_contents) != mojom::ViewType::kExtensionSidePanel) {
+     *tab_id = session_tab_helper->session_id().id();
+     *window_id = session_tab_helper->window_id().id();
+   } else {
 diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome/browser/ui/extensions/extension_side_panel_utils.cc
 --- a/chrome/browser/ui/extensions/extension_side_panel_utils.cc
 +++ b/chrome/browser/ui/extensions/extension_side_panel_utils.cc
 @@ -37,6 +37,26 @@ SidePanelRegistry* GetTabRegistry(content::WebContents* web_contents) {
    return GetTabRegistry(tabs::TabInterface::MaybeGetFromContents(web_contents));
  }
- 
+
 +// Lan: see SetLanSidePanelHandler.
 +LanSidePanelHandler g_lan_side_panel_handler = nullptr;
 +
@@ -79,9 +104,9 @@ diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome
  // the provided `key`.
  bool IsKeyActiveInRegistry(SidePanelRegistry* registry,
 @@ -50,12 +70,20 @@ bool IsKeyActiveInRegistry(SidePanelRegistry* registry,
- 
+
  }  // namespace
- 
+
 +void SetLanSidePanelHandler(LanSidePanelHandler handler) {
 +  g_lan_side_panel_handler = handler;
 +}
@@ -96,7 +121,7 @@ diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome
 +                   LanSidePanelRequest::kToggle)) {
 +    return;
 +  }
- 
+
    SidePanelUI* side_panel_ui = SidePanelUI::From(browser_window);
    if (!side_panel_ui) {
 @@ -71,6 +99,10 @@ void ToggleExtensionSidePanel(BrowserWindowInterface* browser_window,
@@ -120,7 +145,7 @@ diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome
 +  }
    SidePanelEntry::Key extension_key =
        SidePanelEntry::Key(SidePanelEntry::Id::kExtension, extension_id);
- 
+
 @@ -174,6 +210,10 @@ void CloseGlobalExtensionSidePanel(BrowserWindowInterface* browser_window,
    if (!browser_window) {
      return;
@@ -129,7 +154,7 @@ diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome
 +                   LanSidePanelRequest::kClose)) {
 +    return;
 +  }
- 
+
    SidePanelUI* side_panel_ui = SidePanelUI::From(browser_window);
    SidePanelEntry::Key extension_key =
 @@ -211,6 +251,10 @@ void CloseContextualExtensionSidePanel(BrowserWindowInterface* browser_window,
@@ -140,17 +165,17 @@ diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.cc b/chrome
 +                   LanSidePanelRequest::kClose)) {
 +    return;
 +  }
- 
+
    const SidePanelEntry::Key extension_key(SidePanelEntry::Id::kExtension,
                                            extension_id);
 diff --git a/chrome/browser/ui/extensions/extension_side_panel_utils.h b/chrome/browser/ui/extensions/extension_side_panel_utils.h
 --- a/chrome/browser/ui/extensions/extension_side_panel_utils.h
 +++ b/chrome/browser/ui/extensions/extension_side_panel_utils.h
 @@ -17,6 +17,15 @@ class WebContents;
- 
+
  namespace extensions::side_panel_util {
- 
-+// Lan shows extension side panels in its own windows. While a handler is set (Lan's engine layer sets
+
++// Lan: Lan shows extension side panels in its own windows. While a handler is set (Lan's engine layer sets
 +// it), a request goes to it with the browser's active page (or the page given) instead of to Chrome's side
 +// panel, which Chrome's never-shown window can't show. The handler returns false to leave it to Chrome.
 +enum class LanSidePanelRequest { kToggle, kOpen, kClose };
@@ -168,7 +193,7 @@ diff --git a/extensions/browser/api/runtime/runtime_api.cc b/extensions/browser/
 @@ -1290,7 +1290,10 @@ RuntimeGetContextsFunction::GetFrameContexts() {
  int RuntimeGetContextsFunction::GetTabId(content::WebContents& web_contents) {
    mojom::ViewType view_type = extensions::GetViewType(&web_contents);
- 
+
 -  if (view_type == extensions::mojom::ViewType::kDeveloperTools) {
 +  // Lan: also a side panel page that Lan hosts in a tab of its own (marked by
 +  // Lan.extensionSidePanel): Chrome's side panel has no tab.
@@ -176,4 +201,4 @@ diff --git a/extensions/browser/api/runtime/runtime_api.cc b/extensions/browser/
 +      view_type == extensions::mojom::ViewType::kExtensionSidePanel) {
      return -1;
    }
- 
+

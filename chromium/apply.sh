@@ -38,6 +38,8 @@ copy_if_changed() {
   fi
 }
 copy_if_changed "$here/hooks/lan_engine_hooks.h" "$src/chrome/browser/lan_engine_hooks.h"
+copy_if_changed "$here/hooks/lan_debugging_hook.h" "$src/chrome/browser/lan_debugging_hook.h"
+copy_if_changed "$here/hooks/lan_extension_install_hook.h" "$src/chrome/browser/lan_extension_install_hook.h"
 copy_if_changed "$here/hooks/lan_password_prompt_hook.h" "$src/chrome/browser/lan_password_prompt_hook.h"
 copy_if_changed "$here/hooks/lan_permission_hook.h" "$src/chrome/browser/lan_permission_hook.h"
 copy_if_changed "$here/branding/BRANDING" "$src/chrome/app/theme/chromium/BRANDING"
