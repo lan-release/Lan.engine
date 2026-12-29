@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <set>
 #include <optional>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "extensions/browser/crx_installer.h"
 #include "extensions/browser/install/crx_install_error.h"
 #include "extensions/browser/install_approval.h"
+#include "extensions/browser/unpacked_installer.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/mojom/manifest.mojom-shared.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -821,6 +823,51 @@ void InstallPackage(Profile* profile,
       },
       std::move(done)));
   installer->InstallCrx(file);
+}
+
+void ReloadUnpackedExtension(Profile* profile,
+                             const base::FilePath& path,
+                             bool command_line,
+                             base::OnceCallback<void(std::string extension_id, std::string error)> done) {
+  if (!profile || profile->IsOffTheRecord()) {
+    std::move(done).Run(std::string(), "not in an off-the-record profile");
+    return;
+  }
+  if (path.empty()) {
+    std::move(done).Run(std::string(), "needs an extension folder path");
+    return;
+  }
+  // UnpackedInstaller::Shutdown() clears browser_context_ and drops callback_ without invoking it if the profile
+  // closes mid-load; this guard ensures the caller's completion still runs once on teardown.
+  struct CompletionGuard {
+    explicit CompletionGuard(base::OnceCallback<void(std::string, std::string)> cb) : callback(std::move(cb)) {}
+    ~CompletionGuard() {
+      if (callback) {
+        std::move(callback).Run(std::string(), "profile closed during reload");
+      }
+    }
+    base::OnceCallback<void(std::string, std::string)> callback;
+  };
+  auto guard = std::make_unique<CompletionGuard>(std::move(done));
+  scoped_refptr<extensions::UnpackedInstaller> installer = extensions::UnpackedInstaller::Create(profile);
+  installer->set_location(command_line ? extensions::mojom::ManifestLocation::kCommandLine
+                                       : extensions::mojom::ManifestLocation::kUnpacked);
+  installer->set_be_noisy_on_failure(false);
+  installer->set_completion_callback(base::BindOnce(
+      [](std::unique_ptr<CompletionGuard> guard, const extensions::Extension* extension,
+         const base::FilePath&, const std::u16string& error) {
+        if (!guard || !guard->callback) {
+          return;
+        }
+        if (extension && error.empty()) {
+          std::move(guard->callback).Run(extension->id(), std::string());
+        } else {
+          std::string message = base::UTF16ToUTF8(error);
+          std::move(guard->callback).Run(std::string(), message.empty() ? "reload failed" : message);
+        }
+      },
+      std::move(guard)));
+  installer->Load(path);
 }
 
 bool MediaPositionNow(content::WebContents* contents, double* position, double* duration) {

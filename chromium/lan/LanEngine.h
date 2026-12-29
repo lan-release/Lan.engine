@@ -174,6 +174,9 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// The page's context menu: "Translate to <language>" (GitHub #1201). The app translates the page as Arc's
 /// translate popover does (on the Mac from macOS 15); without it Chromium translates. Engine only.
 - (void)browserRequestsPageTranslation:(LanBrowser *)browser;
+/// The words for that row as the menu opens, nil for Chromium's own: "Use Original" on a translated page, where
+/// `browserRequestsPageTranslation:` then puts the page's own words back (GitHub #2895).
+- (nullable NSString *)browserPageTranslationMenuTitle:(LanBrowser *)browser;
 /// The page's context menu on selected text: "Translate “…”", shown on the Mac via Apple's on-device
 /// `TranslationSession` in Lan's own popover (macOS 15+, #2131). `rect` is the selection's bounds in
 /// page points from the top left (zero when unknown). Without it the menu has no such item.
@@ -248,6 +251,9 @@ LAN_EXPORT @interface LanSSLStatus : NSObject
 /// page changed its own entry's address (replaceState); otherwise it is a page of its own in the tab's history.
 /// Only the Chromium engine reports it.
 - (void)browser:(LanBrowser *)browser didNavigateWithinPageToURL:(NSString *)url replaced:(BOOL)replaced;
+/// The page at `url` sent the tab on to another, which took its place in the tab's history (location.replace, a refresh
+/// at once): it was no visit of its own (GitHub #2928). Sent as the page it went to commits.
+- (void)browser:(LanBrowser *)browser pageSentOnFromURL:(NSString *)url;
 /// The page's main-frame load failed with a net error (ERR_ABORTED, a navigation cut off,
 /// is left out): `url` is the address that failed.
 - (void)browser:(LanBrowser *)browser didFailLoadingURL:(NSString *)url errorCode:(NSInteger)errorCode;
@@ -748,6 +754,12 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
                                            color:(nullable NSNumber *)color
                                      addingPages:(NSArray<LanBrowser *> *)adding
                                    removingPages:(NSArray<LanBrowser *> *)removing;
+/// Puts the pages in this order in the tab strips of the hidden Browsers that hold them, so extensions see the tabs as
+/// the sidebar has them (chrome.tabs.query, tab.index; GitHub #2862). Only the pages out of place move, each heard by
+/// extensions as chrome.tabs.onMoved. A tab group an extension made and a split stay whole, at the place of their first
+/// page, and tabs an extension pinned stay first, as Chrome keeps them. Pages not in the list go last, in the order they
+/// have. Does nothing once quitting starts. On the main thread, in a task of its own, as editTabGroup.
++ (void)orderPages:(NSArray<LanBrowser *> *)pages;
 /// Where a new page's (or DevTools') Chromium window is first shown, in screen coordinates, given
 /// its size; an empty rect leaves it where Chromium made it, the top left corner of the primary
 /// display (GitHub #354). Asked on the main thread, before the window shows.
@@ -887,6 +899,15 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
            profilePath:(nullable NSString *)profilePath
             completion:(void (^)(NSString * _Nullable error))completion
     NS_SWIFT_NAME(installPackage(_:extension:manifest:profilePath:completion:));
+/// Loads or reloads an unpacked extension at `path` in a loaded profile (nil profilePath is Default) without
+/// unloading the running version first: when manifest.json or its resources fail to load, the running extension stays
+/// intact and `completion` gets the error on the main queue. `commandLine` keeps ManifestLocation::kCommandLine for
+/// Lan's own copies in Extensions/; NO loads as kUnpacked (chrome://extensions "Load unpacked"). Doesn't load the profile.
++ (void)reloadUnpackedExtensionAtPath:(NSString *)path
+                          commandLine:(BOOL)commandLine
+                          profilePath:(nullable NSString *)profilePath
+                           completion:(void (^)(NSString * _Nullable extensionID, NSString * _Nullable error))completion
+    NS_SWIFT_NAME(reloadUnpackedExtension(atPath:commandLine:profilePath:completion:));
 /// Uninstalls an extension from a loaded profile (nil profilePath is Default) with its data, as chrome://extensions'
 /// Remove does, without asking. NO when the profile hasn't loaded (this doesn't load it), the extension isn't there,
 /// or a policy keeps it: take it out of setManagedExtensionIDs first.
@@ -931,6 +952,13 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Arc's command bar Delete Suggestion does (GitHub #779). NO when the profile hasn't loaded or `url` isn't an
 /// address; this doesn't load the profile.
 + (BOOL)deleteHistoryURL:(NSString *)url profilePath:(nullable NSString *)profilePath;
+/// Called on the main queue once Chromium has deleted some of a loaded profile's history and written it: on Chrome's
+/// pages, or for an extension's chrome.history (GitHub #2934). Not for deleteHistoryURL:, whose page Lan forgets itself, nor
+/// for what Chromium drops for its age or of other devices' visits. `timed`: a time was cleared, from `begin` to `end` (its
+/// end left out; nil for no limit on that side), for the pages in `only` (nil for every page). `deleted`: the pages it has
+/// nothing left of; none when all of the history went. nil profilePath is Default.
++ (void)setHistoryDeletionHandler:(void (^)(NSString * _Nullable profilePath, BOOL timed, NSDate * _Nullable begin, NSDate * _Nullable end,
+                                            NSArray<NSString *> * _Nullable only, NSArray<NSString *> *deleted))handler;
 /// Lan's sidebar in the profile's Chrome bookmarks (nil profilePath is Default; SidebarBookmarks in LanCore), so
 /// chrome://bookmarks lists its spaces, folders and pinned tabs and its Export writes them: `folders` is
 /// SidebarBookmarks.plist's tree, kept in the profile's bookmarks bar ahead of bookmarks made in Chrome, which stay as
@@ -962,6 +990,12 @@ LAN_EXPORT @interface LanEngineRuntime : NSObject
 /// Whether a profile (nil is Default) has loaded in this session: 2 ready, 1 loading (its prefs are being
 /// read), 0 not asked for, so nothing in this process has its Preferences file open.
 + (NSInteger)loadStateOfProfile:(nullable NSString *)profilePath;
+/// Whether a loaded profile has a page open: a tab, a popup, an extension's window. A spare page doesn't count.
++ (BOOL)profileHasPages:(nullable NSString *)profilePath;
+/// Ends the extensions' processes of a loaded profile with no page open (#3000). The IDs it put to rest: none with a page
+/// open or none running. No setting changes, and they are back before the profile's next page loads. An extension with
+/// something in chrome.storage.session (an unlocked password manager) stays up.
++ (NSArray<NSString *> *)restExtensionsInProfile:(nullable NSString *)profilePath;
 /// The sites installed as apps in a loaded profile (nil is Default): id, name, startURL, scope (Discussion #470).
 + (NSArray<NSDictionary<NSString *, id> *> *)installedAppsForProfile:(nullable NSString *)profilePath;
 /// Removes an installed app and its launcher. `completion` (main queue) says whether it went.

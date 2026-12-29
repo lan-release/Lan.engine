@@ -42,6 +42,14 @@ void InstallPackage(Profile* profile,
                     const base::DictValue& manifest,
                     base::OnceCallback<void(std::string error)> done);
 
+// Loads or reloads an unpacked extension at `path` in `profile` without unloading the running version first.
+// `command_line` preserves ManifestLocation::kCommandLine (Lan's Extensions/ copies); false uses kUnpacked.
+// `done` runs once on the UI thread with the loaded extension ID or a non-empty error.
+void ReloadUnpackedExtension(Profile* profile,
+                             const base::FilePath& path,
+                             bool command_line,
+                             base::OnceCallback<void(std::string extension_id, std::string error)> done);
+
 // Result JSON (the reply's "result" object) or error JSON (its "error" object), on the main queue.
 using ProtocolReply = void (^)(NSString* result, NSString* error);
 // An event: its method and its params JSON.

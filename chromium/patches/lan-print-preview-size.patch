@@ -1,0 +1,26 @@
+diff --git a/chrome/browser/printing/print_preview_dialog_controller.cc b/chrome/browser/printing/print_preview_dialog_controller.cc
+--- a/chrome/browser/printing/print_preview_dialog_controller.cc
++++ b/chrome/browser/printing/print_preview_dialog_controller.cc
+@@ -24,6 +24,7 @@
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/guest_view/browser/guest_view_base.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "components/web_modal/web_contents_modal_dialog_host.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
+@@ -137,8 +138,12 @@
+   BrowserWindowInterface* browser =
+       GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
+           outermost_web_contents);
+-  if (browser)
+-    host = browser->GetWebContentsModalDialogHostForWindow();
++  // Lan: the size of the page, not of its Browser's window, which is a never-seen
++  // 1 pt strip: the preview was always as low as kMinDialogSize lets it be.
++  if (browser) {
++    host = browser->GetWebContentsModalDialogHostForTab(
++        tabs::TabInterface::GetFromContents(outermost_web_contents));
++  }
+ 
+   if (host)
+     size->SetToMax(host->GetMaximumDialogSize());

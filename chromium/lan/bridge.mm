@@ -44,6 +44,8 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -232,6 +234,9 @@
 #include "ui/base/base_window.h"
 #include "extensions/browser/view_type_utils.h"
 #include "extensions/common/constants.h"
+#include "extensions/common/extension.h"
+#include "extensions/common/manifest.h"
+#include "extensions/common/manifest_handlers/background_info.h"
 #include "extensions/common/mojom/context_type.mojom.h"
 #include "extensions/browser/permissions/active_tab_permission_granter.h"
 #include "extensions/browser/permissions/site_permissions_helper.h"
@@ -240,9 +245,12 @@
 #include "extensions/browser/event_router.h"
 #include "extensions/common/api/extension_action/action_info.h"
 #include "extensions/browser/disable_reason.h"
+#include "extensions/browser/extension_host.h"
 #include "extensions/browser/extension_registrar.h"
 #include "chrome/browser/extensions/menu_manager.h"
 #include "extensions/browser/extension_system.h"
+#include "extensions/browser/process_manager.h"
+#include "extensions/browser/api/storage/session_storage_manager.h"
 #include "extensions/browser/unpacked_installer.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_prefs.h"
@@ -1291,6 +1299,129 @@ class DevToolsFrontendObserver : public content::WebContentsObserver {
   LanBrowser* __weak page_;
 };
 
+// Extensions put to rest in a profile with no page open (GitHub #3000): a tab container's kept their processes, over a
+// gigabyte for three containers with five extensions, until Lan quit. The profile itself stays loaded (#476). They rest
+// as crashed ones do, in the registry's terminated list, so no setting changes and nothing hears of a switch turned off.
+std::map<Profile*, std::vector<scoped_refptr<const extensions::Extension>>>& RestingExtensions() {
+  static auto* resting = new std::map<Profile*, std::vector<scoped_refptr<const extensions::Extension>>>();
+  return *resting;
+}
+
+// Lan's own network rules (ChromiumFilterLists): the app keeps them in step with the lists, so they never rest.
+constexpr char kLanFilterExtension[] = "nddccjlgchhhajchaphmkffkclfmcemb";
+
+// Woken extensions with a background page that is still loading, and until when the profile's pages wait for it. A
+// blocker (uBlock Origin) listens to requests from there, and Chromium doesn't hold one for a listener still to come: a
+// container's first page got past it in one run of five.
+struct WakingExtensions {
+  std::vector<extensions::ExtensionId> ids;
+  base::TimeTicks until;
+};
+std::map<Profile*, WakingExtensions>& Waking() {
+  static auto* waking = new std::map<Profile*, WakingExtensions>();
+  return *waking;
+}
+
+bool ExtensionsAreWaking(Profile* profile) {
+  auto it = Waking().find(profile);
+  if (it == Waking().end()) {
+    return false;
+  }
+  auto* registry = extensions::ExtensionRegistry::Get(profile);
+  auto* processes = extensions::ProcessManager::Get(profile);
+  std::erase_if(it->second.ids, [&](const extensions::ExtensionId& id) {
+    extensions::ExtensionHost* host = processes->GetBackgroundHostForExtension(id);
+    return !registry->enabled_extensions().Contains(id) || (host && host->has_loaded_once());
+  });
+  if (it->second.ids.empty() || base::TimeTicks::Now() >= it->second.until) {
+    Waking().erase(it);
+    return false;
+  }
+  return true;
+}
+
+// Whether any window of the profile holds a page: a tab of Lan's, a popup, an extension's window. Not a host's blank
+// page, nor a spare, which is in no window.
+bool ProfileHasPages(Profile* profile) {
+  bool found = false;
+  GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* browser) {
+    if (browser->GetProfile()->GetOriginalProfile() != profile) {
+      return true;
+    }
+    TabStripModel* tabs = browser->GetTabStripModel();
+    for (int i = 0; tabs && i < tabs->count(); ++i) {
+      if (!tabs->GetWebContentsAt(i)->GetUserData(content::LanSparePageKey())) {
+        found = true;
+        return false;
+      }
+    }
+    return true;
+  });
+  return found;
+}
+
+NSArray<NSString*>* RestExtensions(Profile* profile) {
+  if (ProfileHasPages(profile)) {
+    return @[];
+  }
+  auto* registry = extensions::ExtensionRegistry::Get(profile);
+  auto* registrar = extensions::ExtensionRegistrar::Get(profile);
+  if (!registry || !registrar) {
+    return @[];
+  }
+  // An extension with something in chrome.storage.session stays up: Chromium clears that when an extension unloads, and
+  // a password manager keeps its unlocked vault there. Held and given back, it would wake unlocked, past the time its own
+  // auto-lock would have run.
+  auto* sessions = extensions::SessionStorageManager::GetForBrowserContext(profile);
+  std::vector<scoped_refptr<const extensions::Extension>> found;
+  for (const auto& extension : registry->enabled_extensions()) {
+    if (sessions && !sessions->GetKeys(extension->id()).empty()) {
+      continue;
+    }
+    // Chrome's own (the PDF viewer) have no process without a page, and a shared module or theme has none at all.
+    if (extension->is_extension() && extension->id() != kLanFilterExtension &&
+        !extensions::Manifest::IsComponentLocation(extension->location())) {
+      found.push_back(extension);
+    }
+  }
+  NSMutableArray<NSString*>* ids = [NSMutableArray array];
+  auto& resting = RestingExtensions()[profile];
+  for (const auto& extension : found) {
+    std::erase_if(resting, [&](const auto& before) { return before->id() == extension->id(); });
+    resting.push_back(extension);
+    registrar->TerminateExtension(extension->id());
+    [ids addObject:base::SysUTF8ToNSString(extension->id())];
+  }
+  return ids;
+}
+
+// Back before the profile's next page, at once: the same extensions, added as at launch. One that was removed, updated
+// or turned off meanwhile is no longer in the terminated list, and stays as it is now.
+void WakeExtensions(Profile* profile) {
+  auto it = RestingExtensions().find(profile);
+  if (it == RestingExtensions().end()) {
+    return;
+  }
+  std::vector<scoped_refptr<const extensions::Extension>> resting = std::move(it->second);
+  RestingExtensions().erase(it);
+  auto* registry = extensions::ExtensionRegistry::Get(profile);
+  auto* registrar = extensions::ExtensionRegistrar::Get(profile);
+  WakingExtensions waking;
+  for (const auto& extension : resting) {
+    if (registry->terminated_extensions().GetByID(extension->id()) == extension.get()) {
+      registry->RemoveTerminated(extension->id());
+      registrar->AddExtension(extension);
+      if (extensions::BackgroundInfo::HasPersistentBackgroundPage(extension.get())) {
+        waking.ids.push_back(extension->id());
+      }
+    }
+  }
+  if (!waking.ids.empty()) {
+    waking.until = base::TimeTicks::Now() + base::Seconds(3);
+    Waking()[profile] = std::move(waking);
+  }
+}
+
 // The hidden Browser that holds a profile's pages, and what arrives in it that Lan didn't put there: a
 // page's popup or link opened in a new tab, which becomes a Lan tab through the opener's delegate.
 class PageHost : public TabStripModelObserver {
@@ -1446,6 +1577,28 @@ class PageHost : public TabStripModelObserver {
     return PagesIn(group);
   }
 
+  // Puts the tabs in the order of `ranks` (+orderPages:), with as few moves as it takes, as extensions hear of each. A
+  // group or a split moves as one, to its first page's place; then the tabs inside each group.
+  void OrderPages(const std::map<LanBrowser*, int>& ranks) {
+    TabStripModel* model = browser_->GetTabStripModel();
+    TabGroupModel* groups = model->group_model();
+    std::vector<tab_groups::TabGroupId> group_ids;
+    if (groups) {
+      group_ids = groups->ListTabGroups();
+    }
+    for (const tab_groups::TabGroupId& group : group_ids) {
+      // Chrome's focus mode holds its group in place, and CHECKs that nothing moves it.
+      if (model->IsEphemeralTabGroup(group)) {
+        return;
+      }
+    }
+    ArrangeTabs(ranks, 0, model->count(), std::nullopt);
+    for (const tab_groups::TabGroupId& group : group_ids) {
+      const gfx::Range tabs = groups->GetTabGroup(group)->ListTabs();
+      ArrangeTabs(ranks, static_cast<int>(tabs.start()), static_cast<int>(tabs.end()), group);
+    }
+  }
+
   void OnTabStripModelDestroyed(TabStripModel* model) override;
 
   // A page that was in the window before it became a host: a Lan tab, as an extension's tabs.create page is.
@@ -1480,6 +1633,102 @@ class PageHost : public TabStripModelObserver {
       }
     }
     return indices;
+  }
+
+  // What moves as one in ArrangeTabs: a tab, a split or a group, and where it goes.
+  struct TabUnit {
+    // Tabs an extension pinned are first in a tab strip, then the blank page, then the ranked, then the others.
+    int section;
+    int rank;
+    int length;
+    std::optional<tab_groups::TabGroupId> group;
+    std::optional<split_tabs::SplitTabId> split;
+  };
+
+  // The tabs from `start` up to `end` in order: the whole tab strip's, or with `inside` that group's own.
+  void ArrangeTabs(const std::map<LanBrowser*, int>& ranks,
+                   int start,
+                   int end,
+                   std::optional<tab_groups::TabGroupId> inside) {
+    TabStripModel* model = browser_->GetTabStripModel();
+    std::vector<TabUnit> units;
+    for (int i = start; i < end; ++i) {
+      content::WebContents* page = model->GetWebContentsAt(i);
+      std::optional<tab_groups::TabGroupId> group = inside ? std::nullopt : model->GetTabGroupForTab(i);
+      std::optional<split_tabs::SplitTabId> split = group ? std::nullopt : model->GetTabAtIndex(i)->GetSplit();
+      auto found = ranks.find(BrowserFor(page));
+      const bool ranked = found != ranks.end();
+      const int section = model->IsTabPinned(i) ? 0 : page == placeholder_.get() ? 1 : ranked ? 2 : 3;
+      const int rank = ranked ? found->second : 0;
+      if (!units.empty() && (group || split) && units.back().group == group && units.back().split == split) {
+        TabUnit& unit = units.back();
+        ++unit.length;
+        if (std::pair(section, rank) < std::pair(unit.section, unit.rank)) {
+          unit.section = section;
+          unit.rank = rank;
+        }
+        continue;
+      }
+      units.push_back({section, rank, 1, group, split});
+    }
+
+    // `order`: the units, by where they are now, as they should come.
+    std::vector<size_t> order(units.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::ranges::stable_sort(order, {}, [&units](size_t unit) {
+      return std::pair(units[unit].section, units[unit].rank);
+    });
+    if (std::ranges::is_sorted(order)) {
+      return;
+    }
+    // The longest run of units already in order among themselves stays; each other one moves once.
+    std::vector<size_t> tails;  // places in `order`, the last of the best run of each length
+    std::vector<std::optional<size_t>> before(order.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      auto tail = std::ranges::lower_bound(tails, order[i], {}, [&order](size_t place) { return order[place]; });
+      if (tail != tails.begin()) {
+        before[i] = *std::prev(tail);
+      }
+      if (tail == tails.end()) {
+        tails.push_back(i);
+      } else {
+        *tail = i;
+      }
+    }
+    std::set<size_t> staying;
+    for (std::optional<size_t> i = tails.back(); i; i = before[*i]) {
+      staying.insert(order[*i]);
+    }
+
+    // `now`: the units as they are, through the moves. A moved unit goes right after the one it follows, so it always
+    // lands between two units, never inside a group or a split.
+    std::vector<size_t> now(units.size());
+    std::iota(now.begin(), now.end(), size_t{0});
+    for (size_t i = 0; i < order.size(); ++i) {
+      const size_t moving = order[i];
+      if (staying.contains(moving)) {
+        continue;
+      }
+      auto place = std::ranges::find(now, moving);
+      const int from = std::accumulate(now.begin(), place, start,
+                                       [&units](int sum, size_t unit) { return sum + units[unit].length; });
+      now.erase(place);
+      auto target = i == 0 ? now.begin() : std::next(std::ranges::find(now, order[i - 1]));
+      const int to = std::accumulate(now.begin(), target, start,
+                                     [&units](int sum, size_t unit) { return sum + units[unit].length; });
+      now.insert(target, moving);
+      if (from == to) {
+        continue;
+      }
+      const TabUnit& unit = units[moving];
+      if (unit.group) {
+        model->MoveGroupTo(*unit.group, to);
+      } else if (unit.split) {
+        model->MoveSplitTo(*unit.split, to, model->IsTabPinned(from), inside);
+      } else {
+        model->MoveWebContentsAt(from, to, /*select_after_move=*/false, inside);
+      }
+    }
   }
 
   void QueueGroup(const tab_groups::TabGroupId& group) {
@@ -1540,7 +1789,13 @@ class PageHost : public TabStripModelObserver {
     }
     // Only a page that opened in front: a background one (an extension's tabs.create with active: false) leaves
     // Chrome's active tab on the page the user is on, which extensions read.
+    base::WeakPtr<content::WebContents> active;
     if (!background) {
+      if (content::WebContents* front = browser_->GetTabStripModel()->GetActiveWebContents(); front && front != page.get()) {
+        active = front->GetWeakPtr();
+      } else if (opener) {
+        active = opener;
+      }
       KeepPlaceholderActive();
     }
     // A page's own pop-up has no visible address yet (renderer-initiated): the one it was opened for.
@@ -1586,6 +1841,15 @@ class PageHost : public TabStripModelObserver {
     if (!host) {
       // Not Lan's to show (blocked, or no page of Lan's opened it): it goes.
       chrome::CloseWebContents(browser_, page.get(), false);
+      // The page that was active is again, unless the app put another one in front: the blank page stayed active, so
+      // extensions saw it as the tab in use and Chrome's own pages found no tab behind them (crash-new-tab-page-customize).
+      if (active && placeholder_ && browser_) {
+        TabStripModel* tabs = browser_->GetTabStripModel();
+        int index = tabs->GetIndexOfWebContents(active.get());
+        if (index != TabStripModel::kNoTab && tabs->GetActiveWebContents() == placeholder_.get()) {
+          tabs->ActivateTabAt(index);
+        }
+      }
       return;
     }
     [host adoptContents:page.get()];
@@ -2086,6 +2350,13 @@ void BuildArcMenu(content::WebContents* contents, const content::ContextMenuPara
     }
     if (model->GetTypeAt(before) == ui::MenuModel::TYPE_SEPARATOR) {
       model->RemoveItemAt(before);
+    }
+  }
+  // A translated page's row goes back to the original (#2895).
+  if (std::optional<size_t> translate = model->GetIndexOfCommandId(IDC_CONTENT_CONTEXT_TRANSLATE);
+      translate && [page.delegate respondsToSelector:@selector(browserPageTranslationMenuTitle:)]) {
+    if (NSString* title = [page.delegate browserPageTranslationMenuTitle:page]; title.length > 0) {
+      model->SetLabel(*translate, base::SysNSStringToUTF16(title));
     }
   }
   // Selected text: Search <engine> for "…" before Copy (not with a link).
@@ -3513,6 +3784,8 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   std::unique_ptr<lan::PageSession> _session;
   NSString* _pendingURL;
   NSString* _filterWaitingURL;
+  // The first load is still to start (startFirstLoad).
+  BOOL _firstLoadWaits;
   base::TimeTicks _filterWaitStarted;
   BOOL _waitingForPopup;
   BOOL _audioMuted;
@@ -3712,11 +3985,31 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   if (!host) {
     return;  // Chrome is shutting down: the page goes with it.
   }
+  WakeExtensions(profile);
   content::WebContents* contents = made.get();
   g_adding_own_page = true;
   host->browser()->GetTabStripModel()->AppendWebContents(std::move(made), /*foreground=*/false);
   g_adding_own_page = false;
   [self contentsCreated:contents];
+  _firstLoadWaits = YES;
+  [self startFirstLoad];
+}
+
+// The page's first load: its saved history, else its address. It waits while the profile's extensions wake
+// (ExtensionsAreWaking), unless the page is sent somewhere else, stopped or closed meanwhile.
+- (void)startFirstLoad {
+  if (!_firstLoadWaits || !_contents || _isClosed || _closeRequested || g_quit.IsClosing()) {
+    return;
+  }
+  content::WebContents* contents = _contents.get();
+  if (ExtensionsAreWaking(Profile::FromBrowserContext(contents->GetBrowserContext()))) {
+    __weak LanBrowser* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [weakSelf startFirstLoad];
+    });
+    return;
+  }
+  _firstLoadWaits = NO;
   if (!_pendingURL && contents->GetController().NeedsReload()) {
     contents->GetController().LoadIfNecessary();
     return;
@@ -3951,6 +4244,14 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
     }
     if (handle->IsSameDocument() && [_delegate respondsToSelector:@selector(browser:didNavigateWithinPageToURL:replaced:)]) {
       [_delegate browser:self didNavigateWithinPageToURL:NS(handle->GetURL().spec()) replaced:handle->DidReplaceEntry()];
+    }
+    // The page's own script put another in its place: where HistoryBackend::AddPage takes the end of the chain from the
+    // page's visit too.
+    const GURL& from = handle->GetPreviousPrimaryMainFrameURL();
+    if (!handle->IsSameDocument() && handle->DidReplaceEntry() && from != handle->GetURL() &&
+        (handle->GetPageTransition() & ui::PAGE_TRANSITION_CLIENT_REDIRECT) &&
+        [_delegate respondsToSelector:@selector(browser:pageSentOnFromURL:)]) {
+      [_delegate browser:self pageSentOnFromURL:NS(from.spec())];
     }
   }
   [self pageAddressChanged];
@@ -4385,7 +4686,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     return NO;
   }
   [LanEngineRuntime synchronizeBundledNetworkFilter];
-  constexpr char id[] = "nddccjlgchhhajchaphmkffkclfmcemb";
+  constexpr const char* id = kLanFilterExtension;
   Profile* profile = Profile::FromBrowserContext(_contents->GetBrowserContext())->GetOriginalProfile();
   auto* registry = extensions::ExtensionRegistry::Get(profile);
   auto* client = extensions::ExtensionsBrowserClient::Get();
@@ -4438,6 +4739,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     _pendingURL = [url copy];
     return;
   }
+  _firstLoadWaits = NO;
   content::NavigationController::LoadURLParams params{GURL(UTF8(url))};
   if (params.url.SchemeIsHTTPOrHTTPS() && [self profileIsStartingFilters]) {
     bool already_waiting = _filterWaitingURL != nil;
@@ -4494,6 +4796,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 
 - (void)stopLoading {
   _filterWaitingURL = nil;
+  _firstLoadWaits = NO;
   if (_contents) {
     _contents->Stop();
   }
@@ -6308,6 +6611,20 @@ class HeldTaskRunner : public base::TaskRunner {
   }
   return nil;
 }
++ (void)orderPages:(NSArray<LanBrowser*>*)pages {
+  if (g_quit.IsClosing()) {
+    return;
+  }
+  std::map<LanBrowser*, int> ranks;
+  for (LanBrowser* page in pages) {
+    ranks.emplace(page, static_cast<int>(ranks.size()));
+  }
+  for (PageHost* host : AllHosts()) {
+    if (host->browser() && !IsClosing(host->browser())) {
+      host->OrderPages(ranks);
+    }
+  }
+}
 + (void)setPageWindowStartHandler:(NSRect (^)(NSSize))handler {
   g_page_window_start = [handler copy];
 }
@@ -6622,6 +6939,11 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   return lan::DeleteHistoryURL(profile, url);
 }
++ (void)setHistoryDeletionHandler:(void (^)(NSString*, BOOL, NSDate*, NSDate*, NSArray<NSString*>*, NSArray<NSString*>*))handler {
+  [self whenReady:^{
+    lan::WatchHistoryDeletions(handler);
+  }];
+}
 + (void)setGraphicsFallbackHandler:(void (^)(void))handler {
   [self whenReady:^{
     lan::WatchGraphicsFallback(handler);
@@ -6644,6 +6966,14 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
     return 2;
   }
   return LoadingProfiles().count(dir) ? 1 : 0;
+}
++ (BOOL)profileHasPages:(NSString*)profilePath {
+  Profile* profile = [self loadedProfile:profilePath];
+  return profile && ProfileHasPages(profile);
+}
++ (NSArray<NSString*>*)restExtensionsInProfile:(NSString*)profilePath {
+  Profile* profile = [self loadedProfile:profilePath];
+  return profile ? RestExtensions(profile) : @[];
 }
 
 #pragma mark Preferences
@@ -6835,6 +7165,34 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                       base::BindOnce(^(std::string error) {
                         done(error.empty() ? nil : base::SysUTF8ToNSString(error));
                       }));
+}
++ (void)reloadUnpackedExtensionAtPath:(NSString*)path
+                          commandLine:(BOOL)commandLine
+                          profilePath:(NSString*)profilePath
+                           completion:(void (^)(NSString* extensionID, NSString* error))completion {
+  void (^done)(NSString*, NSString*) = [completion copy];
+  if (!path.length) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      done(nil, @"needs an extension folder path");
+    });
+    return;
+  }
+  Profile* profile = [self loadedProfile:profilePath];
+  if (!profile) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      done(nil, @"the profile isn't loaded");
+    });
+    return;
+  }
+  lan::ReloadUnpackedExtension(
+      profile, base::FilePath(path.fileSystemRepresentation), commandLine,
+      base::BindOnce(^(std::string extension_id, std::string error) {
+        NSString* id = extension_id.empty() ? nil : base::SysUTF8ToNSString(extension_id);
+        NSString* err = error.empty() ? nil : base::SysUTF8ToNSString(error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          done(id, err);
+        });
+      }));
 }
 + (BOOL)uninstallExtension:(NSString*)extensionID profilePath:(NSString*)profilePath {
   Profile* profile = [self loadedProfile:profilePath];

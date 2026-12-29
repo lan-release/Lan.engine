@@ -1,0 +1,19 @@
+diff --git a/chrome/browser/ui/side_panel/side_panel_ui_base.cc b/chrome/browser/ui/side_panel/side_panel_ui_base.cc
+--- a/chrome/browser/ui/side_panel/side_panel_ui_base.cc
++++ b/chrome/browser/ui/side_panel/side_panel_ui_base.cc
+@@ -56,7 +56,14 @@
+                            std::optional<SidePanelOpenTrigger> open_trigger,
+                            bool suppress_animations) {
+   std::optional<UniqueKey> unique_key = GetUniqueKeyForKey(entry_key);
+-  CHECK(unique_key.has_value());
++  // Lan: the panel is looked up on the tab in front of the Browser, not the one
++  // that asked. Lan's pages share a Browser nobody sees, and the tab in front
++  // there may have loaded nothing yet, so it has no Customize Chrome panel:
++  // the New Tab page's button then stopped Lan (crash-new-tab-page-customize).
++  // Lan shows none of Chrome's side panels, so there is nothing to open.
++  if (!unique_key.has_value()) {
++    return;
++  }
+   Show(unique_key.value(), open_trigger, suppress_animations);
+ }
+ 

@@ -72,6 +72,7 @@ lan-alerts-helper-launch.patch
 webstore-installer-own-install.patch
 lan-file-picker-window.patch
 lan-page-dialogs.patch
+lan-print-preview-size.patch
 lan-native-page-dialogs.patch
 lan-browser-element-checks.patch
 lan-page-hang.patch
@@ -137,3 +138,4 @@ lan-prune-component-updater.patch
 lan-no-persistent-histograms.patch
 lan-native-scripts.patch
 lan-tab-indexes-extensions.patch
+lan-side-panel-entry-missing.patch
