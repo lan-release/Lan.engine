@@ -336,9 +336,9 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
   void MediaSessionMetadataChanged(const std::optional<media_session::MediaMetadata>& metadata) override {}
   void MediaSessionActionsChanged(const std::vector<media_session::mojom::MediaSessionAction>& actions) override {
     std::set<media_session::mojom::MediaSessionAction> now(actions.begin(), actions.end());
-    bool call_changed = CallActions(now) != CallActions(actions_);
+    bool controls_changed = ControlActions(now) != ControlActions(actions_);
     actions_ = std::move(now);
-    if (call_changed && call_) {
+    if (controls_changed && call_) {
       call_();
     }
   }
@@ -351,6 +351,7 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
   const std::optional<media_session::MediaPosition>& position() const { return position_; }
   // Something plays through the session (active, or ducked under another tab's sound).
   bool Playing() const { return state_ == 1 || state_ == 2; }
+  bool ActiveOrSuspended() const { return state_ != 0; }
   media_session::mojom::MicrophoneState microphone() const { return microphone_; }
   media_session::mojom::CameraState camera() const { return camera_; }
 
@@ -363,11 +364,13 @@ class MediaSessionWatch : public content::WebContentsUserData<MediaSessionWatch>
 
   std::set<media_session::mojom::MediaSessionAction> actions_;
   std::optional<media_session::MediaPosition> position_;
-  // The call actions among `actions`, as one value to compare.
-  static int CallActions(const std::set<media_session::mojom::MediaSessionAction>& actions) {
+  // The call and track-navigation actions among `actions`, as one value to compare so late-registered
+  // previoustrack/nexttrack or call handlers refresh the sidebar player's buttons.
+  static int ControlActions(const std::set<media_session::mojom::MediaSessionAction>& actions) {
     using Action = media_session::mojom::MediaSessionAction;
     return (actions.count(Action::kToggleMicrophone) ? 1 : 0) | (actions.count(Action::kToggleCamera) ? 2 : 0) |
-           (actions.count(Action::kHangUp) ? 4 : 0);
+           (actions.count(Action::kHangUp) ? 4 : 0) | (actions.count(Action::kPreviousTrack) ? 8 : 0) |
+           (actions.count(Action::kNextTrack) ? 16 : 0);
   }
 
   MediaSessionChanged changed_;
@@ -441,7 +444,34 @@ void MediaSessionMethod(content::WebContents* contents,
   }
   bool routed = watch && watch->Routes(found->action);
   if (routed) {
-    content::MediaSession::Get(contents)->DidReceiveAction(found->action);
+    // Chromium's MediaSessionImpl::RebuildAndNotifyActionsChanged advertises kPlay, kPause and kStop
+    // for every controllable session even when the page registered no JS action handler. Calling
+    // DidReceiveAction directly only forwards to a JS handler and silently no-ops otherwise (e.g.
+    // Bilibili), whereas Resume/Suspend/Stop(kUI) match Chrome's global media controls: they invoke
+    // the page's handler when present and control the underlying players otherwise.
+    content::MediaSession* session = content::MediaSession::Get(contents);
+    switch (found->action) {
+      case media_session::mojom::MediaSessionAction::kPlay:
+        session->Resume(content::MediaSession::SuspendType::kUI);
+        break;
+      case media_session::mojom::MediaSessionAction::kPause:
+        if (watch->Playing()) {
+          session->Suspend(content::MediaSession::SuspendType::kUI);
+        } else {
+          session->DidReceiveAction(found->action);
+        }
+        break;
+      case media_session::mojom::MediaSessionAction::kStop:
+        if (watch->ActiveOrSuspended()) {
+          session->Stop(content::MediaSession::SuspendType::kUI);
+        } else {
+          session->DidReceiveAction(found->action);
+        }
+        break;
+      default:
+        session->DidReceiveAction(found->action);
+        break;
+    }
   }
   result->Set("handled", routed);
 }
