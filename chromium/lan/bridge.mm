@@ -18,6 +18,7 @@
 #include "lan/adaptive_dark_policy.h"
 #include "lan/bridge.h"
 #include "lan/LanContentBlocker.h"
+#include "lan/download_hold.h"
 #include "lan/downloads.h"
 #include "lan/extension_install_prompt.h"
 #include "lan/password_prompt.h"
@@ -2032,7 +2033,7 @@ void ReportDownload(download::DownloadItem* item, bool removed) {
     return;
   }
   LanDownloadInfo* info = [[LanDownloadInfo alloc] init];
-  info.identifier = item->GetId();
+  info.identifier = lan::DownloadId(item);
   info.paused = item->IsPaused();
   info.url = NS(item->GetURL().spec());
   info.fullPath = NS(item->GetTargetFilePath().value());
@@ -2052,7 +2053,8 @@ void ReportDownload(download::DownloadItem* item, bool removed) {
       info.state = LanDownloadStateInterrupted;
       break;
     default:
-      info.state = LanDownloadStateInProgress;
+      info.hold = static_cast<LanDownloadHold>(lan::HoldOn(item));
+      info.state = info.hold == LanDownloadHoldNone ? LanDownloadStateInProgress : LanDownloadStateHeld;
   }
   if (removed) {
     info.state = LanDownloadStateRemoved;
@@ -5007,20 +5009,20 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 
 // Whether a download in this agent page is the one its agent asked for (the rest are cancelled).
 - (bool)agentDownloadTakes:(download::DownloadItem*)item {
-  return !_agentFinishedDownloads.count(item->GetId()) && !_agentDownloadCancelled && _agentDownloadActive &&
-         item->GetOriginalUrl() == _agentDownloadURL && (!_agentDownloadID || _agentDownloadID == item->GetId());
+  return !_agentFinishedDownloads.count(lan::DownloadId(item)) && !_agentDownloadCancelled && _agentDownloadActive &&
+         item->GetOriginalUrl() == _agentDownloadURL && (!_agentDownloadID || _agentDownloadID == lan::DownloadId(item));
 }
 
 // Whether a download is the one this agent page asked for, cancelled or not: a cancel that came before Chromium made
 // the item (the server hadn't answered yet) leaves it this page's to cancel and report, or the page never became free
 // to start the next one (#985).
 - (bool)agentDownloadIsOurs:(download::DownloadItem*)item {
-  return _agentDownloadActive && !_agentFinishedDownloads.count(item->GetId()) &&
-         (_agentDownloadID ? _agentDownloadID == item->GetId() : item->GetOriginalUrl() == _agentDownloadURL);
+  return _agentDownloadActive && !_agentFinishedDownloads.count(lan::DownloadId(item)) &&
+         (_agentDownloadID ? _agentDownloadID == lan::DownloadId(item) : item->GetOriginalUrl() == _agentDownloadURL);
 }
 
 - (void)agentDownloadItem:(download::DownloadItem*)item {
-  if (_agentFinishedDownloads.count(item->GetId())) {
+  if (_agentFinishedDownloads.count(lan::DownloadId(item))) {
     return;
   }
   if (![self agentDownloadTakes:item] && ![self agentDownloadIsOurs:item]) {
@@ -5029,7 +5031,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     }
     return;
   }
-  _agentDownloadID = item->GetId();
+  _agentDownloadID = lan::DownloadId(item);
   constexpr int64_t kMax = 64 * 1024 * 1024;
   if (item->GetState() == download::DownloadItem::IN_PROGRESS &&
       (_agentDownloadCancelled || item->GetReceivedBytes() > kMax || item->GetTotalBytes() > kMax)) {
@@ -5037,7 +5039,7 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     item->Cancel(/*user_cancel=*/false);
   }
   LanDownloadInfo* info = [[LanDownloadInfo alloc] init];
-  info.identifier = item->GetId();
+  info.identifier = lan::DownloadId(item);
   info.url = NS(item->GetURL().spec());
   info.fullPath = NS(item->GetFullPath().value());
   info.suggestedName = NS(item->GetSuggestedFilename());
@@ -5051,7 +5053,8 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   } else if (item->GetState() == download::DownloadItem::INTERRUPTED) {
     info.state = LanDownloadStateInterrupted;
   } else {
-    info.state = LanDownloadStateInProgress;
+    info.hold = static_cast<LanDownloadHold>(lan::HoldOn(item));
+    info.state = info.hold == LanDownloadHoldNone ? LanDownloadStateInProgress : LanDownloadStateHeld;
   }
   if (_agentDownloadUpdate) {
     _agentDownloadUpdate(info);
@@ -5059,6 +5062,11 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   if (info.state != LanDownloadStateInProgress) {
     _agentDownloadActive = NO;
     _agentDownloadUpdate = nil;
+  }
+  if (info.state == LanDownloadStateHeld) {
+    // An agent has no row to keep it from (#3051): told why, it is over.
+    _agentFinishedDownloads.insert(info.identifier);
+    item->Cancel(/*user_cancel=*/false);
   }
 }
 // Chrome keys the setting by the page that opens the pop-up.
@@ -6695,9 +6703,11 @@ class HeldTaskRunner : public base::TaskRunner {
   g_download_destination_handler = [handler copy];
 }
 + (BOOL)controlDownload:(uint32_t)identifier action:(LanDownloadControl)action {
-  lan::DownloadControl control = action == LanDownloadControlPause    ? lan::DownloadControl::kPause
-                                 : action == LanDownloadControlResume ? lan::DownloadControl::kResume
-                                                                      : lan::DownloadControl::kCancel;
+  lan::DownloadControl control = action == LanDownloadControlPause     ? lan::DownloadControl::kPause
+                                 : action == LanDownloadControlResume  ? lan::DownloadControl::kResume
+                                 : action == LanDownloadControlKeep    ? lan::DownloadControl::kKeep
+                                 : action == LanDownloadControlDiscard ? lan::DownloadControl::kDiscard
+                                                                       : lan::DownloadControl::kCancel;
   return lan::ControlDownload(identifier, control);
 }
 + (void)setProcessEventHandler:(void (^)(NSString*, NSString*, NSString* _Nullable))handler {

@@ -15,12 +15,20 @@
 #include "chrome/browser/profiles/profile_observer.h"
 #include "components/download/public/common/download_item.h"
 #include "content/public/browser/download_manager.h"
+#include "lan/download_hold.h"
 
 namespace lan {
 namespace {
 
 // On a download that was already over when Chrome made its item (one from the profile's history).
 const char kFromHistory[] = "lan.download_from_history";
+
+// A download's id in Lan (DownloadId), on its item until Chrome deletes it: after OnDownloadRemoved.
+const char kDownloadId[] = "lan.download_id";
+struct DownloadIdData : base::SupportsUserData::Data {
+  explicit DownloadIdData(uint32_t id) : id(id) {}
+  const uint32_t id;
+};
 
 class Downloads : public ProfileManagerObserver,
                   public ProfileObserver,
@@ -41,7 +49,7 @@ class Downloads : public ProfileManagerObserver,
 
   bool Control(uint32_t id, DownloadControl control) {
     for (auto& [manager, profile] : managers_) {
-      download::DownloadItem* item = manager->GetDownload(id);
+      download::DownloadItem* item = Find(manager, id);
       if (!item || item->GetState() != download::DownloadItem::IN_PROGRESS) {
         continue;
       }
@@ -55,6 +63,10 @@ class Downloads : public ProfileManagerObserver,
         case DownloadControl::kCancel:
           item->Cancel(/*user_cancel=*/true);
           break;
+        case DownloadControl::kKeep:
+          return KeepHeld(item);
+        case DownloadControl::kDiscard:
+          return DiscardHeld(item);
       }
       return true;
     }
@@ -128,6 +140,19 @@ class Downloads : public ProfileManagerObserver,
   void OnDownloadDestroyed(download::DownloadItem* item) override { item->RemoveObserver(this); }
 
  private:
+  // The manager's download with that DownloadId.
+  static download::DownloadItem* Find(content::DownloadManager* manager, uint32_t id) {
+    content::DownloadManager::DownloadVector items;
+    manager->GetAllDownloads(&items);
+    for (download::DownloadItem* item : items) {
+      auto* data = static_cast<DownloadIdData*>(item->GetUserData(kDownloadId));
+      if (data && data->id == id) {
+        return item;
+      }
+    }
+    return nullptr;
+  }
+
   void Watch(Profile* profile) {
     if (!profiles_.IsObservingSource(profile)) {
       profiles_.AddObservation(profile);
@@ -165,6 +190,18 @@ Downloads& TheDownloads() {
 
 void StartDownloads(DownloadUpdated updated) {
   TheDownloads().Start(updated);
+}
+
+uint32_t DownloadId(download::DownloadItem* item) {
+  // From 1: 0 is no download. WebKit's downloads count from 0x70000000 (WebKitBrowser.swift).
+  static uint32_t last_id = 0;
+  auto* data = static_cast<DownloadIdData*>(item->GetUserData(kDownloadId));
+  if (!data) {
+    auto made = std::make_unique<DownloadIdData>(++last_id);
+    data = made.get();
+    item->SetUserData(kDownloadId, std::move(made));
+  }
+  return data->id;
 }
 
 bool ControlDownload(uint32_t id, DownloadControl control) {

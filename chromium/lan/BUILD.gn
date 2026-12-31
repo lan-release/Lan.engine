@@ -8,6 +8,7 @@ source_set("core") {
     "adaptive_dark_policy.h",
     "bridge.h",
     "bridge.mm",
+    "download_hold.h",
     "downloads.h",
     "downloads.mm",
     "extension_install_prompt.h",
