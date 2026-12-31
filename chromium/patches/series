@@ -139,3 +139,7 @@ lan-no-persistent-histograms.patch
 lan-native-scripts.patch
 lan-tab-indexes-extensions.patch
 lan-side-panel-entry-missing.patch
+lan-occluded-page-picture.patch
+lan-occluded-picture-cap.patch
+lan-zero-refresh-interval.patch
+lan-dark-drawings.patch

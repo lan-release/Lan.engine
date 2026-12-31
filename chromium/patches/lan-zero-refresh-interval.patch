@@ -1,0 +1,86 @@
+Lan: a display's refresh interval that comes out as zero no longer freezes the browser (GitHub #3048, reported by
+sususurt; Chromium's own open report is crbug.com/599331929, with hangs after waking and when displays change, on
+159.0.8154.113 too). Viz keeps the interval in whole microseconds, so a rate above 1 MHz, or an infinite one, became
+zero, and GetSupportedFrameIntervals doubled zero until it passed 71 ms, which it never did: Viz's thread span for good,
+and the browser's own calls that wait for it stopped. Seen with the timer that stands in for a display link
+(ForceMacVSyncTimerForDebugging) and NSScreen.minimumRefreshInterval at 0.4 microseconds. The loop now can't start from
+zero, no place that sets the interval keeps one that isn't positive, and the screen's interval is read once: read twice,
+a valid value and then zero gave an infinite rate.
+
+diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
+index 712dd44ff6..36463167fb 100644
+--- a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
++++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
+@@ -84,6 +84,10 @@ ExternalBeginFrameSourceMac::ExternalBeginFrameSourceMac(
+   min_refresh_interval_ = (refresh_rate > 0)
+                               ? base::Hertz(refresh_rate)
+                               : BeginFrameArgs::DefaultInterval();
++  // Lan: a rate above 1 MHz is an interval of zero in whole microseconds.
++  if (!min_refresh_interval_.is_positive()) {
++    min_refresh_interval_ = BeginFrameArgs::DefaultInterval();
++  }
+
+   // TODO(crbug.com/345275139): Remove this suspend observer once
+   // RecordFirstFrameHistograms() is no longer required.
+@@ -351,6 +355,10 @@ void ExternalBeginFrameSourceMac::OnDisplayLinkCallback(
+     interval = params.display_times_valid ? params.display_interval
+                                           : min_refresh_interval_;
+   }
++  // Lan: a display link can give zero too; keep the interval it had.
++  if (!interval.is_positive()) {
++    interval = min_refresh_interval_;
++  }
+
+   auto callback_delay =
+       params.callback_times_valid ? (now - frame_time) : base::Microseconds(0);
+@@ -544,6 +552,10 @@ base::TimeDelta ExternalBeginFrameSourceMac::GetMinimumFrameInterval() {
+     }
+   }
+
++  // Lan: every caller keeps this as |min_refresh_interval_|.
++  if (!min_interval.is_positive()) {
++    return BeginFrameArgs::DefaultInterval();
++  }
+   return min_interval;
+ }
+
+@@ -575,6 +587,11 @@ ExternalBeginFrameSourceMac::GetSupportedFrameIntervals(
+     return {min_refresh_interval_};
+   }
+
++  // Lan: zero doubled below stays zero, and the loop never ended.
++  if (!min_refresh_interval_.is_positive()) {
++    return {BeginFrameArgs::DefaultInterval()};
++  }
++
+   base::flat_set<base::TimeDelta> supported_intervals;
+
+   // For displays with fixed refresh rates, try to emulate lower rate
+@@ -653,6 +670,10 @@ void ExternalBeginFrameSourceMac::UpdateRefreshRate(float refresh_rate) {
+   }
+
+   base::TimeDelta min_refresh_interval = base::Hertz(refresh_rate);
++  // Lan: no display refreshes that fast; keep the interval it had.
++  if (!min_refresh_interval.is_positive()) {
++    return;
++  }
+   if (AlmostEqual(min_refresh_interval_, min_refresh_interval)) {
+     return;
+   }
+diff --git a/ui/display/mac/screen_mac.mm b/ui/display/mac/screen_mac.mm
+index 1f38d4a312..0a60c3cba0 100644
+--- a/ui/display/mac/screen_mac.mm
++++ b/ui/display/mac/screen_mac.mm
+@@ -186,7 +186,10 @@ DisplayMac BuildDisplayForScreen(NSScreen* screen) {
+   // Query the display's refresh rate. To get a float number such as 59.95Hz,
+   // use 1.0/screen.minimumRefreshInterval instead of
+   // screen.maximumFramesPerSecond, which is an integer.
+-  float refresh_rate = (screen.minimumRefreshInterval > 0)
+-                           ? (1.0 / screen.minimumRefreshInterval)
++  // Lan: read once. A display that is waking or going away could give an interval
++  // to the first of two reads and zero to the second, and so an infinite rate.
++  const NSTimeInterval min_refresh_interval = screen.minimumRefreshInterval;
++  float refresh_rate = (min_refresh_interval > 0)
++                           ? (1.0 / min_refresh_interval)
+                            : screen.maximumFramesPerSecond;
+   display.set_display_frequency(refresh_rate);

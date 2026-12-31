@@ -1,0 +1,120 @@
+Lan: a page whose window is only out of sight keeps its picture. Chromium hides
+a page about a second after its window goes to another space, is covered or is
+minimized. Chrome's windows keep that page's frame (`only_occluded` in
+SetRenderWidgetHostIsHidden), but the exception is for a page drawn by its
+window's compositor. Lan's pages have one each, which lan-page-compositor.patch
+and lan-page-picture.patch empty to one pixel a second after any hide, so the
+page was white when its space came back. After 5 to 10 minutes Chromium had
+evicted its saved frame too, and the page stayed white until it drew a new one.
+
+An occluded page now stops drawing and keeps its picture, compositor and saved
+frame. It gives them back as before once it is really hidden: a tab switch,
+Cmd-H or displays going to sleep (RenderWidgetHostViewMac::Hide). Its host is
+hidden by then and WasOccluded returns early, so SetViewVisible starts it.
+An occluded page is not counted in kMaxHiddenCompositors: each keeps its
+buffers for as long as its window is out of sight.
+
+diff --git a/content/browser/renderer_host/browser_compositor_view_mac.h b/content/browser/renderer_host/browser_compositor_view_mac.h
+index c2c7f04..b38423f 100644
+--- a/content/browser/renderer_host/browser_compositor_view_mac.h
++++ b/content/browser/renderer_host/browser_compositor_view_mac.h
+@@ -184,6 +184,9 @@ class CONTENT_EXPORT BrowserCompositorMac : public DelegatedFrameHostClient,
+   State state_ = HasNoCompositor;
+   void UpdateState();
+   void TransitionToState(State new_state);
++  // Lan: starts giving back what a page that was left keeps: its frame, then
++  // its picture, then its compositor.
++  void ReleaseHiddenCompositor();
+   // Lan: has a kept compositor draw its one-pixel frame.
+   void EmptyHiddenCompositor(uint64_t hide);
+   // Lan: stops a kept compositor once it has drawn its one-pixel frame.
+@@ -206,6 +209,9 @@ class CONTENT_EXPORT BrowserCompositorMac : public DelegatedFrameHostClient,
+   std::unique_ptr<ui::RecyclableCompositorMac> recyclable_compositor_;
+   // Lan: |recyclable_compositor_| kept, not drawing, while the page is hidden.
+   bool own_compositor_hidden_ = false;
++  // Lan: the page is hidden only because its window is out of sight: it keeps
++  // its picture until it is shown or left.
++  bool own_compositor_occluded_ = false;
+   // Lan: counts the hides, so a drop meant for an earlier one is skipped.
+   uint64_t own_compositor_hides_ = 0;
+   // Lan: |recyclable_compositor_| drew its one-pixel frame after the hide.
+diff --git a/content/browser/renderer_host/browser_compositor_view_mac.mm b/content/browser/renderer_host/browser_compositor_view_mac.mm
+index f172b24..957fd25 100644
+--- a/content/browser/renderer_host/browser_compositor_view_mac.mm
++++ b/content/browser/renderer_host/browser_compositor_view_mac.mm
+@@ -272,6 +272,11 @@ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+
+ void BrowserCompositorMac::SetViewVisible(bool visible) {
+   root_layer_->SetVisible(visible);
++  // Lan: the page was left while its window was out of sight. Its host is
++  // hidden already, so no other call says so.
++  if (!visible && own_compositor_occluded_) {
++    ReleaseHiddenCompositor();
++  }
+ }
+
+ void BrowserCompositorMac::UpdateState() {
+@@ -286,6 +291,7 @@ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+     // Lan: a page shown again draws with the compositor it kept while hidden.
+     if (state_ == HasOwnCompositor && own_compositor_hidden_) {
+       own_compositor_hidden_ = false;
++      own_compositor_occluded_ = false;
+       picture_lent_ = false;
+       ForgetHiddenCompositor(this);
+       recyclable_compositor_->Unsuspend();
+@@ -324,17 +330,18 @@ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+       own_compositor_hidden_ = true;
+       ++own_compositor_hides_;
+       delegated_frame_host_->DetachFromCompositor();
+-      delegated_frame_host_->WasHidden(DelegatedFrameHost::HiddenCause::kOther);
+       own_compositor_emptied_ = false;
+       recyclable_compositor_->Suspend();
+-      ForgetHiddenCompositor(this);
+-      GetHiddenCompositors().push_back(this);
+-      TrimHiddenCompositors();
+-      GetUIThreadTaskRunner({})->PostDelayedTask(
+-          FROM_HERE,
+-          base::BindOnce(&BrowserCompositorMac::EmptyHiddenCompositor,
+-                         weak_factory_.GetWeakPtr(), own_compositor_hides_),
+-          kKeepPicture);
++      // Lan: a view still visible is only out of sight: its window is on
++      // another space, covered or minimized. It stops drawing but keeps its
++      // picture, and its frame stays locked, as Chrome's windows do above.
++      // Emptied, it was white when its space came back, and for longer once
++      // the frame was evicted (5 to 10 minutes).
++      if (root_layer_->visible()) {
++        own_compositor_occluded_ = true;
++      } else {
++        ReleaseHiddenCompositor();
++      }
+     }
+     return;
+   }
+@@ -343,6 +350,19 @@ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+   TransitionToState(HasNoCompositor);
+ }
+
++void BrowserCompositorMac::ReleaseHiddenCompositor() {
++  own_compositor_occluded_ = false;
++  delegated_frame_host_->WasHidden(DelegatedFrameHost::HiddenCause::kOther);
++  ForgetHiddenCompositor(this);
++  GetHiddenCompositors().push_back(this);
++  TrimHiddenCompositors();
++  GetUIThreadTaskRunner({})->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&BrowserCompositorMac::EmptyHiddenCompositor,
++                     weak_factory_.GetWeakPtr(), own_compositor_hides_),
++      kKeepPicture);
++}
++
+ void BrowserCompositorMac::EmptyHiddenCompositor(uint64_t hide) {
+   if (state_ != HasOwnCompositor || !own_compositor_hidden_ ||
+       hide != own_compositor_hides_) {
+@@ -438,6 +458,7 @@ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+   }
+   if (state_ == HasOwnCompositor) {
+     own_compositor_hidden_ = false;
++    own_compositor_occluded_ = false;
+     ForgetHiddenCompositor(this);
+     recyclable_compositor_->widget()->ResetNSView();
+     // Lan: a page closed as it is left (one the back/forward cache can't

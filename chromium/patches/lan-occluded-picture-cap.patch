@@ -1,0 +1,66 @@
+Lan: at most two pages whose window is only out of sight keep their picture
+(lan-occluded-page-picture.patch), found by asahasrabuddhe in review of #3044.
+With no limit, nine covered windows held 527 MB of GPU memory more than without
+that patch (738 MB against 211 MB, 1390x1030 points at 2x). Their frames stay
+locked too, and FrameEvictionManager saves five in all, as Lan has
+ScalableFrameEviction off: four covered pages beside one in sight, and the next
+tab left lost its saved frame at once. Past two, the one out of sight longest
+gives its picture, compositor and saved frame back as a page that was left does
+(ReleaseHiddenCompositor), and is white for a moment when its window comes back.
+
+diff --git a/content/browser/renderer_host/browser_compositor_view_mac.mm b/content/browser/renderer_host/browser_compositor_view_mac.mm
+--- a/content/browser/renderer_host/browser_compositor_view_mac.mm
++++ b/content/browser/renderer_host/browser_compositor_view_mac.mm
+@@ -73,15 +73,22 @@
+   return *instance.get();
+ }
+
++// Lan: at most this many pages whose window is only out of sight keep their
++// picture. Each holds a window of GPU buffers (58 MB at 1390x1030 points) and
++// a locked frame, and FrameEvictionManager saves five frames in all: two of
++// these beside the pages in sight leave room for the tabs left last.
++constexpr size_t kMaxOccludedCompositors = 2;
++
++// Lan: pages keeping their picture while out of sight, oldest first.
++base::circular_deque<BrowserCompositorMac*>& GetOccludedCompositors() {
++  static base::NoDestructor<base::circular_deque<BrowserCompositorMac*>>
++      instance;
++  return *instance.get();
++}
++
+ void ForgetHiddenCompositor(BrowserCompositorMac* compositor) {
+-  auto& hidden = GetHiddenCompositors();
+-  for (auto it = hidden.begin(); it != hidden.end();) {
+-    if (*it == compositor) {
+-      it = hidden.erase(it);
+-    } else {
+-      ++it;
+-    }
+-  }
++  base::Erase(GetHiddenCompositors(), compositor);
++  base::Erase(GetOccludedCompositors(), compositor);
+ }
+
+ }  // namespace
+@@ -339,6 +346,13 @@
+       // the frame was evicted (5 to 10 minutes).
+       if (root_layer_->visible()) {
+         own_compositor_occluded_ = true;
++        // Past the cap the one out of sight longest gives its picture back, as
++        // a page that was left does.
++        auto& occluded = GetOccludedCompositors();
++        occluded.push_back(this);
++        while (occluded.size() > kMaxOccludedCompositors) {
++          occluded.front()->ReleaseHiddenCompositor();
++        }
+       } else {
+         ReleaseHiddenCompositor();
+       }
+@@ -525,6 +539,7 @@
+   }
+   GetLentCompositors().clear();
+   GetHiddenCompositors().clear();
++  GetOccludedCompositors().clear();
+ }
+
+ void BrowserCompositorMac::TakeFallbackContentFrom(
