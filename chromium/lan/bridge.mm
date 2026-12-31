@@ -3279,7 +3279,13 @@ bool AskAppLink(LanBrowser* page, content::WebContents* contents, const GURL& ur
     return false;
   }
   const url::Origin* initiator = origin && !origin->opaque() ? &*origin : nullptr;
-  AppLinkOrigin() = initiator ? std::optional<url::Origin>(*initiator) : std::nullopt;
+  // An opaque origin (a sandboxed frame's) is named by the site it came from, as in ExternalProtocolHandler::LaunchUrl,
+  // and never remembered.
+  std::optional<url::Origin> named = origin;
+  if (named && named->opaque()) {
+    named = url::Origin::Create(named->GetTupleOrPrecursorTupleIfOpaque().GetURL());
+  }
+  AppLinkOrigin() = named && !named->opaque() ? named : std::nullopt;
   g_app_link_rememberable = ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(initiator);
   Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
   g_app_link_allowed = g_app_link_rememberable && profile &&
@@ -3398,8 +3404,10 @@ bool LinkOpen(content::WebContents* source,
   if (LinkHandlerPage(source, gurl).is_valid()) {
     return false;
   }
-  // A link or window.open: the page that asked is the origin that started it.
-  if (AskAppLink(page, source, gurl, user_gesture, source->GetPrimaryMainFrame()->GetLastCommittedOrigin())) {
+  // The frame the link is in started it, which need not be the page's own site: "Always allow" is that frame's alone.
+  const bool noted = !initiator_origin && made.url == gurl;
+  const std::optional<url::Origin>& frame = noted ? made.frame : initiator_origin;
+  if (AskAppLink(page, source, gurl, user_gesture, frame)) {
     return true;
   }
   // A windowless agent page has no tab host to adopt a pop-up or new tab; drop it here so Chromium neither spins up
@@ -3407,11 +3415,7 @@ bool LinkOpen(content::WebContents* source,
   if (page.isAgent && !page.delegate) {
     return true;
   }
-  if (!initiator_origin && made.url == gurl) {
-    NoteLink(source, gurl, user_gesture, made.frame, made.referrer);
-  } else {
-    NoteLink(source, gurl, user_gesture, initiator_origin, referrer);
-  }
+  NoteLink(source, gurl, user_gesture, frame, noted ? made.referrer : referrer);
   if (OpensLittleWindow(page, url, disposition, user_gesture) || OpensSplitPane(page, url, disposition, user_gesture)) {
     return true;
   }
