@@ -1,11 +1,12 @@
 diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
 --- a/chrome/app/chrome_main.cc
 +++ b/chrome/app/chrome_main.cc
-@@ -35,7 +35,11 @@
+@@ -35,7 +35,12 @@
  #if BUILDFLAG(IS_MAC)
  #include "chrome/app/chrome_main_mac.h"
  #include "chrome/common/mac/detect_inappropriate_exit.h"
  #include "lan/bridge.h"
++#include "base/apple/foundation_util.h"
 +#include "base/base_paths.h"
 +#include "base/files/file_path.h"
 +#include "base/files/file_util.h"
@@ -13,7 +14,7 @@ diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
  #endif
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
-@@ -70,6 +74,38 @@
+@@ -70,6 +75,49 @@
    return *initial_command_line;
  }
  
@@ -28,8 +29,19 @@ diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
 +// (crash-helper-app-replaced). Its page can't start either way; Lan offers the
 +// restart into the new copy.
 +bool LanFrameworkGoneUnderHelper(const base::CommandLine& command_line) {
-+  if (!command_line.HasSwitch(switches::kProcessType)) {
++  // A helper started without --type counts too: Lan runs a downloaded update's
++  // helpers with --version (UpdatePrewarm), and macOS starts the Alerts one for
++  // a clicked notification. Both stopped on their bundle when the update was
++  // moved under them (crash-update-warm-up-quit). Not Lan itself.
++  const bool helper = command_line.GetProgram().BaseName().value().find(
++                          " Helper") != std::string::npos;
++  if (!command_line.HasSwitch(switches::kProcessType) && !helper) {
 +    return false;
++  }
++  // Its Info.plist can go before the rest: it then doesn't know it is a helper
++  // (LSUIElement), looks for the framework inside its own app and stops there.
++  if (helper && !base::apple::IsBackgroundOnlyProcess()) {
++    return true;
 +  }
 +  base::FilePath exe;
 +  // The path is resolved on disk (realpath), so with the helper's own folder
@@ -52,7 +64,7 @@ diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
  }  // namespace
  
  const base::CommandLine& GetInitialBrowserCommandLine() {
-@@ -181,6 +214,10 @@
+@@ -181,6 +226,10 @@
  
  #if BUILDFLAG(IS_MAC)
    lan::g_another_instance_was_notified = false;
